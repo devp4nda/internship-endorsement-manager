@@ -67,6 +67,50 @@ def _pick_port() -> int:
     raise RuntimeError("No free local port is available.")
 
 
+def _unblock_bundled_dlls() -> None:
+    """
+    When the portable .zip is downloaded (Drive, Messenger, email) and extracted,
+    Windows tags every file with a "Mark of the Web" (Zone.Identifier stream).
+    .NET Framework then refuses to load pythonnet's Python.Runtime.dll and the
+    WebView2 interop DLLs, so the app window cannot open. Remove that tag from our
+    own bundled DLLs before .NET is loaded. Must run before importing webview.
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    bundle_dir = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    removed = 0
+    for sub in ("pythonnet", "webview", "clr_loader"):
+        root = bundle_dir / sub
+        if not root.is_dir():
+            continue
+        for dll in root.rglob("*.dll"):
+            try:
+                os.remove(f"{dll}:Zone.Identifier")
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                print(f"Could not unblock {dll}: {exc}")
+    if removed:
+        print(f"Removed download block from {removed} bundled DLL(s).")
+
+
+def _run_in_browser_fallback(url: str, log_path: Path) -> None:
+    """If the native window cannot open, keep the app usable in the default browser."""
+    import webbrowser
+
+    print("Falling back to the default web browser.")
+    webbrowser.open(url)
+    _show_message(
+        "The app's own window could not be opened on this computer, so it was opened "
+        "in your web browser instead:\n\n"
+        f"{url}\n\n"
+        "Keep this message open while you work.\n"
+        "Click OK when you are finished to close the app.\n\n"
+        f"(Technical details: {log_path})"
+    )
+
+
 def main() -> int:
     if getattr(sys, "frozen", False):
         # Make sure relative imports / resources resolve from the bundle.
@@ -78,6 +122,11 @@ def main() -> int:
         return 0
 
     log_path = _redirect_output_to_log()
+
+    try:
+        _unblock_bundled_dlls()
+    except Exception:
+        traceback.print_exc()
 
     try:
         import uvicorn
@@ -163,11 +212,7 @@ def main() -> int:
         )
     except Exception:
         traceback.print_exc()
-        _show_message(
-            "The app window could not be opened. Microsoft Edge WebView2 may be missing.\n\n"
-            f"Details were saved to:\n{log_path}",
-            error=True,
-        )
+        _run_in_browser_fallback(url, log_path)
     finally:
         server.should_exit = True
         thread.join(timeout=10)
