@@ -36,6 +36,8 @@ CANONICAL_HTE_MAP = {
     "ACFI": "Counselling ACFI",
     "COUNSELLING ASSUMPTA": "Counselling Assumpta",
     "COUNSELING ASSUMPTA": "Counselling Assumpta",
+    "EDUCATIONAL ASSUMPTA": "Educational Assumpta",
+    "ASSUMPTA EDUCATIONAL": "Educational Assumpta",
     "ASSUMPTA": "Counselling Assumpta",
     "COUNSELLING GSTC MAIN": "Counselling GSTC Main",
     "COUNSELING GSTC MAIN": "Counselling GSTC Main",
@@ -58,8 +60,10 @@ CANONICAL_HTE_MAP = {
     "COUNSELING UMV": "Counselling UMV",
     "UM GSTC VISAYAN": "Counselling UMV",
     "UMV": "Counselling UMV",
-    "EDUCATIONAL SETTING": "Educational Setting",
-    "EDUCATIONAL": "Educational Setting",
+    "EDUCATIONAL SETTING": "Educational UMTC",
+    "EDUCATIONAL": "Educational UMTC",
+    "EDUCATIONAL UMTC": "Educational UMTC",
+    "UMTC EDUCATIONAL": "Educational UMTC",
     "IO CITY": "IO City",
     "CITY HALL": "IO City",
     "IO GLOBAL": "IO Global",
@@ -140,12 +144,16 @@ def parse_plotting_date_range(text: str, default_year: int = 2026) -> Tuple[Opti
     )
     if m:
         m1, day1, y1, m2, day2, y2 = m.groups()
-        year2 = int(y2) if y2 else default_year
-        year1 = int(y1) if y1 else year2
+        year1 = int(y1) if y1 else default_year
+        year2 = int(y2) if y2 else (int(y1) if y1 else default_year)
         d1 = parse_excel_date(f"{m1} {int(day1)}, {year1}")
         d2 = parse_excel_date(f"{m2} {int(day2)}, {year2}")
-        if d1 and d2 and d1 > d2 and not y1:
-            d1 = parse_excel_date(f"{m1} {int(day1)}, {year2 - 1}")
+        if d1 and d2 and d1 > d2:
+            if not y2:
+                # Dec to Jan rollover in a late-year semester (e.g., Dec 2026 to Jan 2027)
+                d2 = parse_excel_date(f"{m2} {int(day2)}, {year1 + 1}")
+            elif not y1:
+                d1 = parse_excel_date(f"{m1} {int(day1)}, {year2 - 1}")
         return d1, d2
 
     return None, None
@@ -257,10 +265,12 @@ def validate_deployment_workbook(
     workbook_path: Path,
     source_filename: Optional[str] = None,
     previous_plan_data: Optional[Dict[str, Any]] = None,
+    acknowledged_exceptions: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Parse and validate an internship deployment workbook:
     - Reconcile Student Rotation against Proposed Plotting and Capacity Audit
+    - Run daily cumulative capacity & calendar audit across all stages
     - Extract narrative rules from Assumptions and Rules / Assumptions and January Target
     - Build canonical deployment groups (setting + HTE + start_date + end_date)
       preserving Proposed Plotting roster order where available
@@ -962,6 +972,82 @@ def validate_deployment_workbook(
     )
 
     # -------------------------------------------------------------------------
+    # 4b. Daily Cumulative Capacity & Calendar Audit Across All Stages
+    # -------------------------------------------------------------------------
+    from backend.audit_engine import DEFAULT_EXCLUSION_DATES, audit_plan_daily_timeline
+
+    # Build date-bounded capacity map from Capacity Audit rows so workbook-specific caps are honored
+    ca_hte_caps: Dict[str, Any] = {}
+    for (setting, hte_code, s_iso, e_iso), ca_info in ca_grouped.items():
+        if ca_info.get("capacity") is not None:
+            entry = ca_hte_caps.setdefault(hte_code, {"capacity": int(ca_info["capacity"]), "date_overrides": []})
+            entry["date_overrides"].append(
+                {"start": s_iso, "end": e_iso, "capacity": int(ca_info["capacity"])}
+            )
+            entry["capacity"] = int(ca_info["capacity"])
+
+    daily_audit = audit_plan_daily_timeline(
+        assignments=assignments,
+        hte_capacities=ca_hte_caps if ca_hte_caps else None,
+        exclusion_dates=DEFAULT_EXCLUSION_DATES,
+        acknowledged_exceptions=acknowledged_exceptions,
+    )
+
+    for conf in daily_audit.get("daily_conflicts", []):
+        is_turn = conf.get("is_turnover_day", False)
+        is_ack = conf.get("acknowledged", False)
+        if is_ack:
+            add_finding(
+                "info",
+                "Acknowledged Turnover / Overlap Exception",
+                "AUDIT_TURNOVER_ACKNOWLEDGED",
+                (
+                    f"{conf['explanation']} [Acknowledged by {conf.get('acknowledged_by')}: {conf.get('acknowledged_reason')}]"
+                ),
+                sheet=required_roles["proposed_plotting"] or required_roles["capacity_audit"] or "Workbook",
+                details=conf,
+            )
+        elif is_turn:
+            add_finding(
+                "warning",
+                "Same-Day Cohort Turnover Overlap",
+                "AUDIT_DAILY_TURNOVER_CONFLICT",
+                (
+                    f"{conf['explanation']} Static Capacity Audit rows pass individually, "
+                    f"but cumulative attendance on {conf['date']} exceeds capacity. "
+                    f"Use 'Acknowledge Turnover Exception' in the Daily Timeline Inspector to document approval, or shift start dates."
+                ),
+                sheet=required_roles["proposed_plotting"] or required_roles["capacity_audit"] or "Workbook",
+                details=conf,
+            )
+        else:
+            add_finding(
+                "blocking",
+                "Daily Cumulative Capacity Exceeded",
+                "AUDIT_DAILY_CAPACITY_EXCEEDED",
+                conf["explanation"],
+                sheet=required_roles["capacity_audit"] or "Workbook",
+                details=conf,
+            )
+
+    for safe_ov in daily_audit.get("safe_multi_cohort_overlaps", []):
+        cohort_str = " + ".join(
+            f"Stage {c['rotation_stage']} ({c['student_count']} interns, {c['start_date']}..{c['end_date']})"
+            for c in safe_ov.get("cohorts", [])
+        )
+        add_finding(
+            "info",
+            "Verified Multi-Cohort Overlap Within Cap",
+            "AUDIT_SAFE_COHORT_OVERLAP",
+            (
+                f"Overlapping cohorts at {safe_ov['hte_code']} from {safe_ov['overlap_start']} to {safe_ov['overlap_end']} "
+                f"({safe_ov['overlap_workdays']} workday(s)): {cohort_str} = {safe_ov['combined_active_count']} active / capacity {safe_ov['capacity']}."
+            ),
+            sheet=required_roles["capacity_audit"] or "Workbook",
+            details=safe_ov,
+        )
+
+    # -------------------------------------------------------------------------
     # 5. Build Canonical Deployment Groups (Preserving Proposed Plotting Order)
     # -------------------------------------------------------------------------
     deployment_groups: List[Dict[str, Any]] = []
@@ -1049,6 +1135,7 @@ def validate_deployment_workbook(
         "mapped_roles": required_roles,
         "title": sr_title,
         "subtitle": sr_subtitle,
+        "daily_audit_summary": daily_audit["summary"],
     }
 
     return {
@@ -1068,6 +1155,7 @@ def validate_deployment_workbook(
         "narrative_rules": narrative_rules,
         "diff": diff_summary,
         "sheet_summary": sheet_summary,
+        "daily_audit": daily_audit,
         "assignments": serializable_assignments,
         "deployment_groups": deployment_groups,
     }

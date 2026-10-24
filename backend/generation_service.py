@@ -221,6 +221,16 @@ def compute_plan_letter_units(
                 (templates_by_id.get(rec.get("template_id")) if rec else None)
                 or templates_by_key.get(f"{setting}:{hte_code}")
             )
+            if not tpl:
+                # Setting-level fallback template so newly added HTEs generate letters immediately
+                for t in templates_by_key.values():
+                    if (
+                        t.get("setting") == setting
+                        and t.get("is_active", 1)
+                        and Path(t.get("stored_template_path", "")).is_file()
+                    ):
+                        tpl = t
+                        break
 
             blocking_reasons = []
             if not rec:

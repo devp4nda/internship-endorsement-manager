@@ -22,12 +22,19 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import {
+  CellDiagnosticsReport,
+  DailyAuditReport,
   DeploymentPlan,
   FacultyProfile,
+  GeneratedScheduleResponse,
   GenerationBatch,
+  HteDailySeriesPoint,
+  HteSchedulerConfig,
   LetterUnit,
   OverviewResponse,
   RecipientProfile,
+  RepairResult,
+  SchedulerDefaultsResponse,
   TemplateRecord,
   ThruEntry,
 } from "./types";
@@ -35,6 +42,7 @@ import {
 type NavTab =
   | "overview"
   | "plans"
+  | "scheduler"
   | "generate"
   | "profiles"
   | "templates"
@@ -52,11 +60,62 @@ export function App() {
   // Plans state
   const [plans, setPlans] = useState<DeploymentPlan[]>([]);
   const [selectedPlan, setSelectedPlan] = useState<DeploymentPlan | null>(null);
-  const [planSubTab, setPlanSubTab] = useState<"findings" | "diff" | "rules">("findings");
+  const [planSubTab, setPlanSubTab] = useState<
+    "findings" | "timeline" | "diagnostics" | "diff" | "rules"
+  >("findings");
   const [findingFilter, setFindingFilter] = useState<"all" | "blocking" | "warning" | "info">("all");
   const [ackChecked, setAckChecked] = useState<boolean>(false);
   const [uploadingPlan, setUploadingPlan] = useState<boolean>(false);
   const [customPlanLabel, setCustomPlanLabel] = useState<string>("");
+  const [repairingPlan, setRepairingPlan] = useState<boolean>(false);
+  const [repairResult, setRepairResult] = useState<RepairResult | null>(null);
+  const [showRepairModal, setShowRepairModal] = useState<boolean>(false);
+
+  // Daily Timeline & Diagnostics state
+  const [planTimeline, setPlanTimeline] = useState<DailyAuditReport | null>(null);
+  const [planDiagnostics, setPlanDiagnostics] = useState<CellDiagnosticsReport | null>(null);
+  const [loadingDiagnostics, setLoadingDiagnostics] = useState<boolean>(false);
+  const [selectedHteTimeline, setSelectedHteTimeline] = useState<string>("All");
+  const [selectedDayInspector, setSelectedDayInspector] = useState<{
+    hte_code: string;
+    point: HteDailySeriesPoint;
+  } | null>(null);
+  const [exceptionReasonInput, setExceptionReasonInput] = useState<Record<string, string>>({});
+  const [acknowledgingException, setAcknowledgingException] = useState<string | null>(null);
+  const [diagFilter, setDiagFilter] = useState<"all" | "blocking" | "warning" | "info">("all");
+  const [diagSheetFilter, setDiagSheetFilter] = useState<string>("All");
+
+  // Cohort Schedule Designer & Balancer state
+  const [schedulerDefaults, setSchedulerDefaults] = useState<SchedulerDefaultsResponse | null>(null);
+  const [schedPlanLabel, setSchedPlanLabel] = useState<string>(
+    "BS Psychology Internship Cohort Schedule (2026-2027)"
+  );
+  const [schedSemesterStart, setSchedSemesterStart] = useState<string>("2026-10-12");
+  const [schedTargetCompletion, setSchedTargetCompletion] = useState<string>("2027-01-13");
+  const [schedRosterText, setSchedRosterText] = useState<string>("");
+  const [schedHteConfigs, setSchedHteConfigs] = useState<HteSchedulerConfig[]>([]);
+  const [schedExclusionsText, setSchedExclusionsText] = useState<string>("");
+  const [generatedSchedule, setGeneratedSchedule] = useState<GeneratedScheduleResponse | null>(null);
+  const [generatingSchedule, setGeneratingSchedule] = useState<boolean>(false);
+  const [schedSubTab, setSchedSubTab] = useState<"groups" | "rotations" | "students" | "timeline">(
+    "groups"
+  );
+  const [editingSchedGroup, setEditingSchedGroup] = useState<{
+    setting: string;
+    old_hte_code: string;
+    old_start_date: string;
+    new_hte_code: string;
+    new_start_date: string;
+    rotation_stage: number | null;
+  } | null>(null);
+  const [exportingWorkbook, setExportingWorkbook] = useState<boolean>(false);
+  const [exportedDownloadUrl, setExportedDownloadUrl] = useState<string | null>(null);
+  const [showAddHteModal, setShowAddHteModal] = useState<boolean>(false);
+  const [newHteSetting, setNewHteSetting] = useState<string>("Clinical");
+  const [newHteCode, setNewHteCode] = useState<string>("");
+  const [newHteCap, setNewHteCap] = useState<number>(5);
+  const [newHteWorkweek, setNewHteWorkweek] = useState<number>(5);
+  const [savingHteConfigs, setSavingHteConfigs] = useState<boolean>(false);
 
   // Generate Letters state
   const [letterUnits, setLetterUnits] = useState<LetterUnit[]>([]);
@@ -129,6 +188,8 @@ export function App() {
   useEffect(() => {
     if (activeTab === "plans") {
       loadPlansView();
+    } else if (activeTab === "scheduler") {
+      loadSchedulerView();
     } else if (activeTab === "generate") {
       loadGenerateView();
     } else if (activeTab === "profiles") {
@@ -141,6 +202,22 @@ export function App() {
       loadSettingsView();
     }
   }, [activeTab]);
+
+  const loadPlanAuditAndDiagnostics = async (planId: string) => {
+    setLoadingDiagnostics(true);
+    try {
+      const [timelineRes, diagRes] = await Promise.all([
+        api.getPlanAuditTimeline(planId),
+        api.getPlanDiagnostics(planId),
+      ]);
+      setPlanTimeline(timelineRes);
+      setPlanDiagnostics(diagRes);
+    } catch {
+      // Non-fatal if source workbook path is unavailable
+    } finally {
+      setLoadingDiagnostics(false);
+    }
+  };
 
   const loadPlansView = async (targetPlanId?: string) => {
     try {
@@ -156,11 +233,155 @@ export function App() {
         const detail = await api.getPlan(idToLoad);
         setSelectedPlan(detail);
         setAckChecked(false);
+        setSelectedDayInspector(null);
+        await loadPlanAuditAndDiagnostics(idToLoad);
       } else {
         setSelectedPlan(null);
+        setPlanTimeline(null);
+        setPlanDiagnostics(null);
       }
     } catch (err: any) {
       setBanner({ type: "error", text: err.message });
+    }
+  };
+
+  const handleAcknowledgeException = async (hteCode: string, date: string | null, revoke = false) => {
+    if (!selectedPlan) return;
+    const key = `${hteCode}|${date || "*"}`;
+    const reason =
+      (exceptionReasonInput[key] || "").trim() ||
+      `Coordinator approved same-day incoming/outgoing cohort turnover at ${hteCode} on ${date || "all dates"}`;
+    setAcknowledgingException(key);
+    try {
+      const res = await api.acknowledgePlanException(selectedPlan.id, {
+        hte_code: hteCode,
+        date,
+        reason,
+        acknowledged_by: "BS Psychology OJT Coordinator",
+        revoke,
+      });
+      setSelectedPlan(res.plan);
+      setPlanTimeline(res.daily_audit);
+      const diag = await api.getPlanDiagnostics(selectedPlan.id);
+      setPlanDiagnostics(diag);
+      await refreshOverview();
+      setBanner({
+        type: "success",
+        text: revoke
+          ? `Revoked turnover/overlap exception for ${hteCode} (${date || "all dates"}).`
+          : `Acknowledged turnover/overlap exception for ${hteCode} (${date || "all dates"}).`,
+      });
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setAcknowledgingException(null);
+    }
+  };
+
+  const loadSchedulerView = async () => {
+    try {
+      const defs = await api.getSchedulerDefaults();
+      setSchedulerDefaults(defs);
+      if (!schedHteConfigs.length) {
+        setSchedHteConfigs(defs.hte_configs);
+      }
+      if (!schedExclusionsText.trim()) {
+        setSchedExclusionsText(defs.exclusion_dates.map((d) => d.date).join("\n"));
+      }
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    }
+  };
+
+  const handleGenerateSchedule = async () => {
+    const students = schedRosterText
+      .split("\n")
+      .map((line) => line.replace(/^\s*\d+[\.\)]\s*/, "").trim())
+      .filter(Boolean);
+    if (students.length === 0) {
+      setBanner({ type: "error", text: "Provide at least one student name in the cohort roster." });
+      return;
+    }
+    const exclusions = schedExclusionsText
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setGeneratingSchedule(true);
+    setBanner(null);
+    setExportedDownloadUrl(null);
+    try {
+      const res = await api.generateSchedule({
+        students,
+        semester_start_date: schedSemesterStart,
+        target_completion_date: schedTargetCompletion,
+        hte_configs: schedHteConfigs,
+        exclusion_dates: exclusions,
+        plan_label: schedPlanLabel,
+      });
+      setGeneratedSchedule(res);
+      setBanner({
+        type: res.audit.summary.daily_conflict_count === 0 ? "success" : "info",
+        text: `Generated balanced 4-stage schedule for ${res.student_count} students across ${res.group_count} deployment groups. Max completion: ${res.max_completion_date} (${res.audit.summary.daily_conflict_count} daily capacity conflicts).`,
+      });
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setGeneratingSchedule(false);
+    }
+  };
+
+  const handleAdjustGroupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!generatedSchedule || !editingSchedGroup) return;
+    try {
+      const updated = await api.adjustSchedule({
+        schedule: generatedSchedule,
+        setting: editingSchedGroup.setting,
+        old_hte_code: editingSchedGroup.old_hte_code,
+        old_start_date: editingSchedGroup.old_start_date,
+        new_hte_code: editingSchedGroup.new_hte_code,
+        new_start_date: editingSchedGroup.new_start_date,
+        rotation_stage: editingSchedGroup.rotation_stage,
+      });
+      setGeneratedSchedule(updated);
+      setEditingSchedGroup(null);
+      setBanner({
+        type: updated.audit.summary.daily_conflict_count === 0 ? "success" : "info",
+        text: `Updated deployment group and recomputed downstream rotations (${updated.audit.summary.daily_conflict_count} daily capacity conflicts).`,
+      });
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    }
+  };
+
+  const handleExportScheduleWorkbook = async (importAsPlan: boolean, autoActivate: boolean) => {
+    if (!generatedSchedule) return;
+    setExportingWorkbook(true);
+    setBanner(null);
+    try {
+      const res = await api.exportScheduleWorkbook({
+        schedule: generatedSchedule,
+        import_as_plan: importAsPlan,
+        auto_activate: autoActivate,
+      });
+      setExportedDownloadUrl(res.download_url);
+      if (importAsPlan && res.imported_plan) {
+        await refreshOverview();
+        await loadPlansView(res.imported_plan.id);
+        setBanner({
+          type: "success",
+          text: `Exported 5-sheet .xlsx workbook and imported as plan '${res.imported_plan.plan_label}' (${res.imported_plan.blocking_count} blocking errors).`,
+        });
+      } else {
+        setBanner({
+          type: "success",
+          text: `Exported 5-sheet .xlsx deployment workbook (${res.filename}). Click Download .XLSX below.`,
+        });
+      }
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setExportingWorkbook(false);
     }
   };
 
@@ -308,6 +529,32 @@ export function App() {
     }
   };
 
+  const handleRepairPlan = async (planId?: string) => {
+    const targetId = planId || selectedPlan?.id;
+    if (!targetId) return;
+    setRepairingPlan(true);
+    setBanner(null);
+    try {
+      const res = await api.repairPlan(targetId);
+      setRepairResult(res.repair_report);
+      setShowRepairModal(true);
+      setSelectedPlan(res.plan);
+      await refreshOverview();
+      await loadPlansView(res.plan.id);
+      if (planSubTab === "diagnostics") {
+        await handleOpenDiagnostics(res.plan.id);
+      }
+      setBanner({
+        type: "success",
+        text: `Workbook successfully repaired! Applied ${res.repair_report.repairs_applied_count} fix(es). Remaining blocking errors: ${res.repair_report.remaining_blocking_count}. Plan is now ready for review.`,
+      });
+    } catch (err: any) {
+      setBanner({ type: "error", text: `Auto-repair failed: ${err.message}` });
+    } finally {
+      setRepairingPlan(false);
+    }
+  };
+
   const handleBootstrapTemplates = async () => {
     setBootstrapping(true);
     setBanner(null);
@@ -401,6 +648,70 @@ export function App() {
       await loadProfilesView();
       await refreshOverview();
       setBanner({ type: "success", text: `Saved recipient profile for ${editingRecipient.hte_code}.` });
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    }
+  };
+
+  const handleDeleteRecipient = async (hteCode: string) => {
+    if (!window.confirm(`Are you sure you want to delete or deactivate partner HTE '${hteCode}'?`)) {
+      return;
+    }
+    try {
+      const res = await api.deleteRecipient(hteCode);
+      await loadProfilesView();
+      await refreshOverview();
+      setBanner({ type: "success", text: res.message });
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    }
+  };
+
+  const handleAddHteToScheduler = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = newHteCode.trim();
+    if (!cleanCode) return;
+    if (schedHteConfigs.some((c) => c.hte_code.toLowerCase() === cleanCode.toLowerCase())) {
+      setBanner({ type: "error", text: `HTE '${cleanCode}' already exists in schedule configuration.` });
+      return;
+    }
+    const newEntry: HteSchedulerConfig = {
+      setting: newHteSetting,
+      hte_code: cleanCode,
+      capacity: Math.max(1, newHteCap),
+      workweek_days: newHteWorkweek,
+    };
+    setSchedHteConfigs([...schedHteConfigs, newEntry]);
+    setNewHteCode("");
+    setShowAddHteModal(false);
+    setBanner({ type: "success", text: `Added '${cleanCode}' to schedule configuration.` });
+  };
+
+  const handleRemoveHteFromScheduler = (hteCode: string) => {
+    setSchedHteConfigs(schedHteConfigs.filter((c) => c.hte_code !== hteCode));
+    setBanner({ type: "info", text: `Removed '${hteCode}' from current cohort configuration.` });
+  };
+
+  const handleSaveSchedulerHteConfigs = async () => {
+    setSavingHteConfigs(true);
+    try {
+      const res = await api.saveSchedulerHteConfigs(schedHteConfigs);
+      setBanner({
+        type: "success",
+        text: `Saved ${res.saved_count} HTE configurations as defaults for future cohorts.`,
+      });
+    } catch (err: any) {
+      setBanner({ type: "error", text: err.message });
+    } finally {
+      setSavingHteConfigs(false);
+    }
+  };
+
+  const handleResetSchedulerHteConfigs = async () => {
+    try {
+      const defs = await api.getSchedulerDefaults();
+      setSchedHteConfigs(defs.hte_configs || []);
+      setBanner({ type: "info", text: "Reset HTE list to standard defaults." });
     } catch (err: any) {
       setBanner({ type: "error", text: err.message });
     }
@@ -516,6 +827,16 @@ export function App() {
           </button>
 
           <button
+            className={`nav-btn ${activeTab === "scheduler" ? "active" : ""}`}
+            onClick={() => setActiveTab("scheduler")}
+          >
+            <span className="nav-btn-left">
+              <Sparkles size={17} />
+              <span>Schedule designer</span>
+            </span>
+          </button>
+
+          <button
             className={`nav-btn ${activeTab === "generate" ? "active" : ""}`}
             onClick={() => setActiveTab("generate")}
           >
@@ -597,7 +918,8 @@ export function App() {
           <div>
             <h1 className="page-title">
               {activeTab === "overview" && "Coordinator Overview"}
-              {activeTab === "plans" && "Deployment Plans & Cross-Sheet Validation"}
+              {activeTab === "plans" && "Deployment Plans, Daily Capacity Audit & Cell Diagnostics"}
+              {activeTab === "scheduler" && "Cohort Schedule Designer & Capacity Balancer"}
               {activeTab === "generate" && "Generate Endorsement Letters"}
               {activeTab === "profiles" && "Recipients, Thru Lines & Educational Faculty"}
               {activeTab === "templates" && "Reusable Word Templates (One-Time Setup)"}
@@ -607,7 +929,7 @@ export function App() {
             <p className="page-subtitle">
               {overview?.active_plan
                 ? `Active Plan: ${overview.active_plan.plan_label} (${overview.active_plan.student_count} interns • ${overview.active_plan.group_count} deployment groups)`
-                : "No active deployment plan loaded — import a deployment workbook to begin"}
+                : "No active deployment plan loaded — import a deployment workbook or design a new cohort schedule"}
             </p>
           </div>
 
@@ -626,6 +948,10 @@ export function App() {
                 </span>
               </button>
             )}
+            <button className="btn" onClick={() => setActiveTab("scheduler")}>
+              <Sparkles size={15} />
+              <span>Schedule Designer</span>
+            </button>
             <button className="btn" onClick={() => setActiveTab("plans")}>
               <Upload size={15} />
               <span>Import Workbook</span>
@@ -836,8 +1162,9 @@ export function App() {
                     <h2 className="card-title">Import & Validate Deployment Workbook (.xlsx)</h2>
                     <p className="card-desc">
                       Treats <strong>Student Rotation</strong> as the assignment/date authority and reconciles it
-                      against <strong>Proposed Plotting</strong> (written rosters and date spans) and{" "}
-                      <strong>Capacity Audit</strong> (summing rows split across rotation stages).
+                      against <strong>Proposed Plotting</strong> (written rosters and date spans),{" "}
+                      <strong>Capacity Audit</strong> (including daily cumulative occupancy and same-day turnover),{" "}
+                      <strong>January Target</strong>, and <strong>Assumptions</strong>.
                     </p>
                   </div>
                 </div>
@@ -965,15 +1292,58 @@ export function App() {
                         <strong>{selectedPlan.group_count}</strong> deployment groups
                       </p>
                     </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <a
+                        href={`/api/plans/${encodeURIComponent(selectedPlan.id)}/download-workbook`}
+                        download
+                        className="btn btn-sm"
+                      >
+                        <Download size={14} />
+                        <span>Download Stored .XLSX</span>
+                      </a>
+                    </div>
                   </div>
 
                   {/* Activation Gate Box */}
                   {selectedPlan.blocking_count > 0 ? (
-                    <div className="alert-banner alert-error" style={{ marginBottom: 16 }}>
-                      <div>
-                        <strong>Activation Blocked:</strong> This workbook has{" "}
-                        <strong>{selectedPlan.blocking_count}</strong> unresolved blocking error(s) across sheets.
-                        Conflicts must be corrected in the workbook rather than silently resolved.
+                    <div
+                      className="alert-banner alert-error"
+                      style={{
+                        marginBottom: 16,
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 12,
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 280 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                          <AlertCircle size={18} color="var(--accent-danger)" />
+                          <strong>Activation Blocked: {selectedPlan.blocking_count} Unresolved Error(s)</strong>
+                        </div>
+                        <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                          Reconciliation identified {selectedPlan.blocking_count} blocking discrepancy(ies) between
+                          Student Rotation, Proposed Plotting, and Capacity Audit. You can automatically fix all errors
+                          with one click.
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          className="btn btn-warning"
+                          onClick={() => handleRepairPlan(selectedPlan.id)}
+                          disabled={repairingPlan}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 8,
+                            fontWeight: 600,
+                            padding: "8px 16px",
+                          }}
+                        >
+                          <Sparkles size={16} />
+                          <span>{repairingPlan ? "Repairing Workbook..." : "Auto-Repair Workbook"}</span>
+                        </button>
                       </div>
                     </div>
                   ) : selectedPlan.status !== "active" ? (
@@ -989,7 +1359,8 @@ export function App() {
                         />
                         <span>
                           <strong>Coordinator Acknowledgement:</strong> I have reviewed the validation findings,
-                          narrative scheduling rules, and replacement diff, and confirm activating this deployment plan.
+                          daily cumulative capacity timeline, narrative scheduling rules, and replacement diff, and
+                          confirm activating this deployment plan.
                         </span>
                       </label>
                       <button
@@ -1013,8 +1384,119 @@ export function App() {
                     </div>
                   )}
 
+                  {showRepairModal && repairResult && (
+                    <div
+                      className="card"
+                      style={{
+                        marginBottom: 16,
+                        border: "1px solid var(--border-color)",
+                        backgroundColor: "var(--card-bg)",
+                        padding: 16,
+                        borderRadius: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          marginBottom: 12,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <CheckCircle2 size={20} color="var(--accent-success)" />
+                          <h4 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
+                            Workbook Auto-Repair Report
+                          </h4>
+                        </div>
+                        <div style={{ display: "flex", gap: 8 }}>
+                          <a
+                            href={api.getRepairedWorkbookDownloadUrl(selectedPlan.id)}
+                            download
+                            className="btn btn-sm"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                          >
+                            <Download size={14} />
+                            <span>Download Repaired .XLSX</span>
+                          </a>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => setShowRepairModal(false)}
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          gap: 16,
+                          flexWrap: "wrap",
+                          marginBottom: 12,
+                          padding: "8px 12px",
+                          backgroundColor: "rgba(15, 118, 110, 0.05)",
+                          borderRadius: 6,
+                          fontSize: 13,
+                        }}
+                      >
+                        <div>
+                          <strong>Repairs Applied:</strong>{" "}
+                          <span className="badge badge-ready">{repairResult.repairs_applied_count} fixes</span>
+                        </div>
+                        <div>
+                          <strong>Blocking Errors:</strong>{" "}
+                          <span style={{ textDecoration: "line-through", color: "var(--text-secondary)" }}>
+                            {repairResult.initial_blocking_count}
+                          </span>{" "}
+                          →{" "}
+                          <span className="badge badge-ready">
+                            {repairResult.remaining_blocking_count} remaining
+                          </span>
+                        </div>
+                        <div>
+                          <strong>Total Assigned Students:</strong>{" "}
+                          <strong>{repairResult.validation_summary.student_count}</strong>
+                        </div>
+                        <div>
+                          <strong>Total Letter Groups:</strong>{" "}
+                          <strong>{repairResult.validation_summary.group_count}</strong>
+                        </div>
+                      </div>
+
+                      <div style={{ maxHeight: 220, overflowY: "auto" }}>
+                        <table style={{ width: "100%", fontSize: 12.5 }}>
+                          <thead>
+                            <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border-color)" }}>
+                              <th style={{ padding: "6px 8px" }}>Sheet</th>
+                              <th style={{ padding: "6px 8px" }}>Issue Code</th>
+                              <th style={{ padding: "6px 8px" }}>Cell</th>
+                              <th style={{ padding: "6px 8px" }}>Repair Description</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {repairResult.repairs.map((rep, idx) => (
+                              <tr key={idx} style={{ borderBottom: "1px solid rgba(0,0,0,0.05)" }}>
+                                <td style={{ padding: "6px 8px", fontWeight: 500 }}>{rep.sheet}</td>
+                                <td style={{ padding: "6px 8px" }}>
+                                  <span className="cell-coord-badge" style={{ fontSize: 11 }}>
+                                    {rep.code}
+                                  </span>
+                                </td>
+                                <td style={{ padding: "6px 8px", color: "var(--accent-teal)" }}>
+                                  {rep.cell_coordinate || "—"}
+                                </td>
+                                <td style={{ padding: "6px 8px" }}>{rep.description}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="filter-bar" style={{ justifyContent: "space-between" }}>
-                    <div className="pill-tabs">
+                    <div className="pill-tabs" style={{ flexWrap: "wrap" }}>
                       <button
                         className={`pill-tab ${planSubTab === "findings" ? "active" : ""}`}
                         onClick={() => setPlanSubTab("findings")}
@@ -1022,16 +1504,32 @@ export function App() {
                         Validation Findings ({selectedPlan.findings.length})
                       </button>
                       <button
+                        className={`pill-tab ${planSubTab === "timeline" ? "active" : ""}`}
+                        onClick={() => setPlanSubTab("timeline")}
+                      >
+                        Daily Capacity & Timeline Audit
+                        {planTimeline
+                          ? ` (${planTimeline.summary.unacknowledged_conflict_count} active / ${planTimeline.summary.safe_overlap_days_count} safe overlap days)`
+                          : ""}
+                      </button>
+                      <button
+                        className={`pill-tab ${planSubTab === "diagnostics" ? "active" : ""}`}
+                        onClick={() => setPlanSubTab("diagnostics")}
+                      >
+                        Cross-Sheet Cell Diagnostician
+                        {planDiagnostics ? ` (${planDiagnostics.summary.total_diagnostics})` : ""}
+                      </button>
+                      <button
                         className={`pill-tab ${planSubTab === "rules" ? "active" : ""}`}
                         onClick={() => setPlanSubTab("rules")}
                       >
-                        Narrative Rules for Human Review ({selectedPlan.narrative_rules.length})
+                        Narrative Rules ({selectedPlan.narrative_rules.length})
                       </button>
                       <button
                         className={`pill-tab ${planSubTab === "diff" ? "active" : ""}`}
                         onClick={() => setPlanSubTab("diff")}
                       >
-                        Replacement Diff vs Prior Plan
+                        Replacement Diff
                       </button>
                     </div>
 
@@ -1081,6 +1579,554 @@ export function App() {
                             ))}
                         </tbody>
                       </table>
+                    </div>
+                  )}
+
+                  {/* SUB-TAB: DAILY CAPACITY & TIMELINE AUDIT */}
+                  {planSubTab === "timeline" && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                      {!planTimeline ? (
+                        <div style={{ padding: 24, color: "var(--text-secondary)" }}>
+                          {loadingDiagnostics
+                            ? "Computing daily cumulative capacity & calendar audit..."
+                            : "Daily timeline audit data unavailable."}
+                        </div>
+                      ) : (
+                        <>
+                          <div className="stats-grid">
+                            <div className="stat-card">
+                              <div className="stat-label">Scheduled Student-Workdays</div>
+                              <div className="stat-value">
+                                {planTimeline.summary.total_scheduled_student_workdays.toLocaleString()}
+                              </div>
+                              <div className="stat-meta">
+                                {planTimeline.summary.total_required_hours.toLocaleString()} required hours •{" "}
+                                {planTimeline.summary.workday_mismatch_count} span length mismatches
+                              </div>
+                            </div>
+                            <div className="stat-card">
+                              <div className="stat-label">Same-Day Turnover Overlaps</div>
+                              <div className="stat-value">
+                                {planTimeline.summary.turnover_conflict_count}
+                              </div>
+                              <div className="stat-meta">
+                                {planTimeline.summary.acknowledged_conflict_count} acknowledged •{" "}
+                                {planTimeline.summary.unacknowledged_conflict_count} unacknowledged
+                              </div>
+                            </div>
+                            <div className="stat-card">
+                              <div className="stat-label">Safe Multi-Cohort Overlaps</div>
+                              <div className="stat-value">
+                                {planTimeline.safe_multi_cohort_overlaps.length} spans
+                              </div>
+                              <div className="stat-meta">
+                                {planTimeline.summary.safe_overlap_days_count} workdays where concurrent stages stay ≤ cap
+                              </div>
+                            </div>
+                            <div className="stat-card">
+                              <div className="stat-label">Multi-Day Capacity Breaches</div>
+                              <div className="stat-value">
+                                {planTimeline.summary.multi_day_conflict_count}
+                              </div>
+                              <div className="stat-meta">
+                                {planTimeline.summary.student_chronology_issue_count} student chronology issues
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Daily Conflict & Turnover Witnesses */}
+                          {planTimeline.daily_conflicts.length > 0 && (
+                            <div className="card" style={{ background: "var(--surface-muted)" }}>
+                              <h3 className="card-title" style={{ marginBottom: 8 }}>
+                                Daily Cumulative Capacity & Turnover Witnesses ({planTimeline.daily_conflicts.length})
+                              </h3>
+                              <p className="card-desc" style={{ marginBottom: 12 }}>
+                                Per-group static audits check each rotation stage in isolation, whereas the daily
+                                cumulative sweep evaluates all active cohorts on each calendar workday. Same-day
+                                outgoing/incoming turnover overlaps can be explicitly acknowledged and documented by the
+                                coordinator below.
+                              </p>
+                              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                                {planTimeline.daily_conflicts.map((cw) => {
+                                  const key = `${cw.hte_code}|${cw.date}`;
+                                  return (
+                                    <div
+                                      key={cw.id}
+                                      className="card"
+                                      style={{
+                                        borderLeft: cw.acknowledged
+                                          ? "4px solid var(--success)"
+                                          : cw.is_turnover_day
+                                          ? "4px solid var(--warning)"
+                                          : "4px solid var(--danger)",
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          justifyContent: "space-between",
+                                          alignItems: "flex-start",
+                                          gap: 12,
+                                        }}
+                                      >
+                                        <div>
+                                          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                                            <strong>
+                                              {cw.hte_code} — {cw.date} ({cw.day_of_week})
+                                            </strong>
+                                            <span
+                                              className={`badge ${
+                                                cw.acknowledged
+                                                  ? "badge-ready"
+                                                  : cw.is_turnover_day
+                                                  ? "badge-warning"
+                                                  : "badge-blocking"
+                                              }`}
+                                            >
+                                              {cw.acknowledged
+                                                ? "ACKNOWLEDGED TURNOVER EXCEPTION"
+                                                : cw.is_turnover_day
+                                                ? "SAME-DAY TURNOVER OVERLAP"
+                                                : "CAPACITY EXCEEDED"}
+                                            </span>
+                                            <span className="badge badge-neutral">
+                                              Active: {cw.active_count} / Cap: {cw.capacity} (+{cw.overage})
+                                            </span>
+                                          </div>
+                                          <p style={{ margin: "6px 0", fontSize: 13 }}>{cw.explanation}</p>
+                                          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                            {cw.cohorts.map((ch, idx) => (
+                                              <div key={idx}>
+                                                • <strong>Stage {ch.rotation_stage}</strong> ({ch.start_date} →{" "}
+                                                {ch.end_date}): <strong>{ch.student_count} interns</strong>{" "}
+                                                {ch.is_ending_today ? "[Outgoing: last day]" : ""}
+                                                {ch.is_starting_today ? "[Incoming: first day]" : ""}
+                                              </div>
+                                            ))}
+                                          </div>
+                                          {cw.acknowledged && (
+                                            <div
+                                              style={{
+                                                marginTop: 6,
+                                                fontSize: 12,
+                                                color: "var(--success)",
+                                                fontWeight: 600,
+                                              }}
+                                            >
+                                              ✓ Acknowledged by {cw.acknowledged_by} ({cw.acknowledged_at}):{" "}
+                                              {cw.acknowledged_reason}
+                                            </div>
+                                          )}
+                                        </div>
+
+                                        {!cw.acknowledged ? (
+                                          <div
+                                            style={{
+                                              display: "flex",
+                                              flexDirection: "column",
+                                              gap: 6,
+                                              minWidth: 280,
+                                            }}
+                                          >
+                                            <input
+                                              type="text"
+                                              className="input"
+                                              placeholder="Reason (e.g. AM outgoing / PM incoming orientation)"
+                                              value={exceptionReasonInput[key] || ""}
+                                              onChange={(e) =>
+                                                setExceptionReasonInput({
+                                                  ...exceptionReasonInput,
+                                                  [key]: e.target.value,
+                                                })
+                                              }
+                                            />
+                                            <button
+                                              className="btn btn-primary btn-sm"
+                                              disabled={acknowledgingException === key}
+                                              onClick={() => handleAcknowledgeException(cw.hte_code, cw.date, false)}
+                                            >
+                                              <CheckCircle2 size={13} />
+                                              <span>
+                                                {acknowledgingException === key
+                                                  ? "Saving acknowledgement..."
+                                                  : "Acknowledge Turnover Exception"}
+                                              </span>
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <button
+                                            className="btn btn-sm"
+                                            disabled={acknowledgingException === key}
+                                            onClick={() => handleAcknowledgeException(cw.hte_code, cw.date, true)}
+                                          >
+                                            <span>
+                                              {acknowledgingException === key
+                                                ? "Revoking..."
+                                                : "Revoke Acknowledgement"}
+                                            </span>
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Safe Multi-Cohort Overlaps */}
+                          {planTimeline.safe_multi_cohort_overlaps.length > 0 && (
+                            <div className="card">
+                              <h3 className="card-title" style={{ marginBottom: 6 }}>
+                                Safe Multi-Cohort Concurrent Overlaps ({planTimeline.safe_multi_cohort_overlaps.length})
+                              </h3>
+                              <p className="card-desc" style={{ marginBottom: 10 }}>
+                                Overlapping rotation stages at the same HTE whose combined daily occupancy stays within
+                                the site capacity ceiling.
+                              </p>
+                              <div className="table-wrap">
+                                <table>
+                                  <thead>
+                                    <tr>
+                                      <th>Setting</th>
+                                      <th>HTE Code</th>
+                                      <th>Overlap Window</th>
+                                      <th>Concurrent Stages</th>
+                                      <th>Combined Daily Occupancy vs Cap</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {planTimeline.safe_multi_cohort_overlaps.map((ov, i) => (
+                                      <tr key={i}>
+                                        <td>
+                                          <span className="badge badge-setting">{ov.setting}</span>
+                                        </td>
+                                        <td>
+                                          <strong>{ov.hte_code}</strong>
+                                        </td>
+                                        <td>
+                                          {ov.overlap_start} → {ov.overlap_end} ({ov.overlap_workdays} workdays)
+                                        </td>
+                                        <td>
+                                          {ov.cohorts
+                                            .map(
+                                              (c) =>
+                                                `Stage ${c.rotation_stage} (${c.student_count} interns: ${c.start_date}..${c.end_date})`
+                                            )
+                                            .join(" + ")}
+                                        </td>
+                                        <td>
+                                          <span className="badge badge-ready">
+                                            {ov.combined_active_count} / {ov.capacity} interns (SAFE)
+                                          </span>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Per-HTE Daily Concurrency Timeline & Heatmap Inspector */}
+                          <div className="card">
+                            <div className="filter-bar" style={{ justifyContent: "space-between" }}>
+                              <div>
+                                <h3 className="card-title">
+                                  Per-HTE Daily Concurrency Timeline & Site Calendar Inspector
+                                </h3>
+                                <p className="card-desc">
+                                  Click any workday pill to inspect exact active cohorts and student names on that date.
+                                  Clinical Luntian uses a 6-day (Mon–Sat) calendar; all other 17 HTEs use 5-day
+                                  (Mon–Fri).
+                                </p>
+                              </div>
+                              <select
+                                className="select"
+                                value={selectedHteTimeline}
+                                onChange={(e) => setSelectedHteTimeline(e.target.value)}
+                              >
+                                <option value="All">All Active HTEs ({planTimeline.hte_summaries.length})</option>
+                                {planTimeline.hte_summaries.map((h) => (
+                                  <option key={h.hte_code} value={h.hte_code}>
+                                    {h.hte_code} (Peak {h.peak_active_count}/{h.peak_capacity})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            {selectedDayInspector && (
+                              <div
+                                className="card"
+                                style={{
+                                  background: "var(--surface-muted)",
+                                  marginBottom: 14,
+                                  borderLeft: "4px solid var(--primary)",
+                                }}
+                              >
+                                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                                  <strong>
+                                    Day Inspector: {selectedDayInspector.hte_code} on{" "}
+                                    {selectedDayInspector.point.date} ({selectedDayInspector.point.day_of_week}) —{" "}
+                                    {selectedDayInspector.point.active_count} /{" "}
+                                    {selectedDayInspector.point.capacity} active interns
+                                  </strong>
+                                  <button
+                                    className="btn btn-sm"
+                                    onClick={() => setSelectedDayInspector(null)}
+                                  >
+                                    Close
+                                  </button>
+                                </div>
+                                <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+                                  {selectedDayInspector.point.cohorts.map((ch, idx) => (
+                                    <div key={idx} style={{ fontSize: 12.5 }}>
+                                      <strong>
+                                        Stage {ch.rotation_stage} ({ch.start_date} → {ch.end_date}) —{" "}
+                                        {ch.student_count} intern(s):
+                                      </strong>{" "}
+                                      {ch.students.join("; ")}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                              {planTimeline.hte_summaries
+                                .filter(
+                                  (h) => selectedHteTimeline === "All" || h.hte_code === selectedHteTimeline
+                                )
+                                .map((h) => (
+                                  <div key={h.hte_code} className="card" style={{ padding: 14 }}>
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        justifyContent: "space-between",
+                                        alignItems: "center",
+                                        marginBottom: 8,
+                                      }}
+                                    >
+                                      <div>
+                                        <strong>{h.hte_code}</strong>{" "}
+                                        <span className="badge badge-setting">{h.setting}</span>{" "}
+                                        <span className="badge badge-neutral">{h.calendar_basis}</span>
+                                      </div>
+                                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                                        Distinct students: <strong>{h.distinct_students_total}</strong> • Active
+                                        workdays: <strong>{h.active_workdays_count}</strong> • Peak daily:{" "}
+                                        <strong>
+                                          {h.peak_active_count} / {h.peak_capacity}
+                                        </strong>{" "}
+                                        {h.peak_date ? `on ${h.peak_date}` : ""}
+                                      </div>
+                                    </div>
+                                    <div className="timeline-strip">
+                                      {h.daily_series.map((pt) => (
+                                        <button
+                                          key={pt.date}
+                                          type="button"
+                                          className={`timeline-day-pill status-${pt.status}`}
+                                          onClick={() =>
+                                            setSelectedDayInspector({ hte_code: h.hte_code, point: pt })
+                                          }
+                                          title={`${pt.date} (${pt.day_of_week}): ${pt.active_count}/${pt.capacity} interns (${pt.cohort_count} stage cohort(s))`}
+                                        >
+                                          <span>{pt.date.slice(5)}</span>
+                                          <span>
+                                            {pt.active_count}/{pt.capacity}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                ))}
+                            </div>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* SUB-TAB: CROSS-SHEET CELL DIAGNOSTICIAN */}
+                  {planSubTab === "diagnostics" && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                      {!planDiagnostics ? (
+                        <div style={{ padding: 24, color: "var(--text-secondary)" }}>
+                          {loadingDiagnostics
+                            ? "Inspecting workbook cell coordinates and formulas across all 5 sheets..."
+                            : "Cell-level diagnostics unavailable."}
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <h3 className="card-title" style={{ marginBottom: 8 }}>
+                              5-Sheet Reconciliation Identity Checks ({planDiagnostics.reconciliation_checks.length})
+                            </h3>
+                            <div className="recon-grid">
+                              {planDiagnostics.reconciliation_checks.map((chk) => (
+                                <div key={chk.check_id} className={`recon-card ${chk.status}`}>
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      alignItems: "center",
+                                      marginBottom: 4,
+                                    }}
+                                  >
+                                    <strong>
+                                      {chk.check_id}: {chk.label}
+                                    </strong>
+                                    <span
+                                      className={`badge ${
+                                        chk.status === "passed"
+                                          ? "badge-ready"
+                                          : chk.status === "warning"
+                                          ? "badge-warning"
+                                          : "badge-blocking"
+                                      }`}
+                                    >
+                                      {chk.status.toUpperCase()}
+                                    </span>
+                                  </div>
+                                  <div style={{ fontSize: 12, marginBottom: 4 }}>
+                                    <span className="cell-coord-badge">{chk.cell_range}</span>
+                                  </div>
+                                  <div style={{ fontSize: 12.5 }}>
+                                    <strong>Expected:</strong> {chk.expected} • <strong>Actual:</strong>{" "}
+                                    {chk.actual}
+                                  </div>
+                                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
+                                    {chk.explanation}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="filter-bar" style={{ justifyContent: "space-between" }}>
+                              <div>
+                                <h3 className="card-title">
+                                  Pinpointed Cell-Coordinate Discrepancy Diagnostics (
+                                  {planDiagnostics.cell_diagnostics.length})
+                                </h3>
+                                <p className="card-desc">
+                                  Exact Excel A1 & R#C# coordinates, formula inspection, current vs expected value,
+                                  root cause, and concrete fix instructions.
+                                </p>
+                              </div>
+                              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                                {selectedPlan.blocking_count > 0 && (
+                                  <button
+                                    className="btn btn-warning btn-sm"
+                                    onClick={() => handleRepairPlan(selectedPlan.id)}
+                                    disabled={repairingPlan}
+                                    style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}
+                                  >
+                                    <Sparkles size={14} />
+                                    <span>{repairingPlan ? "Repairing..." : "Auto-Repair All Issues"}</span>
+                                  </button>
+                                )}
+                                <select
+                                  className="select"
+                                  value={diagSheetFilter}
+                                  onChange={(e) => setDiagSheetFilter(e.target.value)}
+                                >
+                                  <option value="All">All Worksheets</option>
+                                  <option value="Proposed Plotting">Proposed Plotting</option>
+                                  <option value="Student Rotation">Student Rotation</option>
+                                  <option value="Capacity Audit">Capacity Audit</option>
+                                  <option value="January Target">January Target</option>
+                                  <option value="Assumptions">Assumptions</option>
+                                </select>
+                                <div className="pill-tabs">
+                                  {(["all", "blocking", "warning", "info"] as const).map((sev) => (
+                                    <button
+                                      key={sev}
+                                      className={`pill-tab ${diagFilter === sev ? "active" : ""}`}
+                                      onClick={() => setDiagFilter(sev)}
+                                    >
+                                      {sev.toUpperCase()}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="table-wrap">
+                              <table>
+                                <thead>
+                                  <tr>
+                                    <th>Severity</th>
+                                    <th>Exact Cell Coordinate</th>
+                                    <th>Current vs Expected Value</th>
+                                    <th>Root Cause & Concrete Fix Suggestion</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {planDiagnostics.cell_diagnostics
+                                    .filter(
+                                      (d) =>
+                                        (diagFilter === "all" || d.severity === diagFilter) &&
+                                        (diagSheetFilter === "All" || d.sheet === diagSheetFilter)
+                                    )
+                                    .map((d) => (
+                                      <tr key={d.id}>
+                                        <td>
+                                          <span className={`badge badge-${d.severity}`}>
+                                            {d.severity.toUpperCase()}
+                                          </span>
+                                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                                            {d.code}
+                                          </div>
+                                        </td>
+                                        <td>
+                                          <span className="cell-coord-badge">{d.cell_coordinate}</span>
+                                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                                            {d.sheet} ({d.rc_coordinate})
+                                          </div>
+                                          {d.formula && (
+                                            <div style={{ fontSize: 11, marginTop: 3 }}>
+                                              Formula: <code>{d.formula}</code>
+                                            </div>
+                                          )}
+                                        </td>
+                                        <td style={{ maxWidth: 280 }}>
+                                          <div>
+                                            <strong>Current:</strong> <code>{d.current_value}</code>
+                                          </div>
+                                          <div style={{ marginTop: 4 }}>
+                                            <strong>Expected:</strong> <code>{d.expected_value}</code>
+                                          </div>
+                                        </td>
+                                        <td>
+                                          <div>
+                                            <strong>Root Cause:</strong> {d.root_cause}
+                                          </div>
+                                          <div
+                                            style={{
+                                              marginTop: 4,
+                                              color: "var(--primary-hover)",
+                                              fontWeight: 500,
+                                            }}
+                                          >
+                                            <strong>Fix:</strong> {d.suggested_fix}
+                                          </div>
+                                          {d.related_coordinates?.length > 0 && (
+                                            <div style={{ marginTop: 4, fontSize: 11.5, color: "var(--text-muted)" }}>
+                                              Related: {d.related_coordinates.join(", ")}
+                                            </div>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
 
@@ -1154,6 +2200,709 @@ export function App() {
                           </div>
                         </div>
                       )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ================================================================
+              TAB 2B: COHORT SCHEDULE DESIGNER & CAPACITY BALANCER
+             ================================================================ */}
+          {activeTab === "scheduler" && (
+            <>
+              <div className="card">
+                <div className="card-header">
+                  <div>
+                    <h2 className="card-title">
+                      Cohort Schedule Designer & Multi-Stage Capacity Balancer
+                    </h2>
+                    <p className="card-desc">
+                      Design conflict-free 4-stage internship schedules for future cohorts (Clinical 15d/120h,
+                      Counseling 13d/100h, Educational 8d/60h, IO 15d/120h), enforcing site workweeks (6-day Mon–Sat at
+                      Clinical Luntian, 5-day Mon–Fri elsewhere), holiday exclusions, and zero same-day HTE capacity
+                      over-allocation. Exports a complete 5-sheet <code>.xlsx</code> deployment workbook.
+                    </p>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      className="btn btn-primary"
+                      onClick={handleGenerateSchedule}
+                      disabled={generatingSchedule}
+                    >
+                      <Sparkles size={15} />
+                      <span>
+                        {generatingSchedule
+                          ? "Balancing 4-Stage Schedule..."
+                          : "Generate & Balance 4-Stage Schedule"}
+                      </span>
+                    </button>
+                    {generatedSchedule && (
+                      <>
+                        <button
+                          className="btn"
+                          onClick={() => handleExportScheduleWorkbook(false, false)}
+                          disabled={exportingWorkbook}
+                        >
+                          <Download size={15} />
+                          <span>Export 5-Sheet .XLSX</span>
+                        </button>
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => handleExportScheduleWorkbook(true, true)}
+                          disabled={exportingWorkbook}
+                        >
+                          <CheckCircle2 size={15} />
+                          <span>Export, Validate & Activate Plan</span>
+                        </button>
+                      </>
+                    )}
+                    {exportedDownloadUrl && (
+                      <a href={exportedDownloadUrl} download className="btn btn-sm">
+                        <Download size={14} />
+                        <span>Download .XLSX File</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+                  <div className="card" style={{ background: "var(--surface-muted)" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: 10,
+                      }}
+                    >
+                      <h3 className="card-title">1. Cohort Roster & Semester Window</h3>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {schedulerDefaults?.active_plan_students?.length ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              setSchedRosterText(schedulerDefaults.active_plan_students.join("\n"))
+                            }
+                          >
+                            Load Active Cohort ({schedulerDefaults.active_plan_students.length})
+                          </button>
+                        ) : null}
+                        {schedRosterText.trim() ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            style={{ color: "var(--danger, #ef4444)" }}
+                            onClick={() => setSchedRosterText("")}
+                          >
+                            Clear Roster
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <div className="form-grid" style={{ marginBottom: 10 }}>
+                      <div className="form-field" style={{ gridColumn: "1 / -1" }}>
+                        <label>Schedule / Workbook Label</label>
+                        <input
+                          className="input"
+                          value={schedPlanLabel}
+                          onChange={(e) => setSchedPlanLabel(e.target.value)}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label>Semester Start Date</label>
+                        <input
+                          type="date"
+                          className="input"
+                          value={schedSemesterStart}
+                          onChange={(e) => setSchedSemesterStart(e.target.value)}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label>Target Completion Date</label>
+                        <input
+                          type="date"
+                          className="input"
+                          value={schedTargetCompletion}
+                          onChange={(e) => setSchedTargetCompletion(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="form-field" style={{ marginBottom: 10 }}>
+                      <label>
+                        Student Roster (one student per line —{" "}
+                        {
+                          schedRosterText
+                            .split("\n")
+                            .map((s) => s.trim())
+                            .filter(Boolean).length
+                        }{" "}
+                        students)
+                      </label>
+                      <textarea
+                        className="textarea"
+                        rows={8}
+                        value={schedRosterText}
+                        onChange={(e) => setSchedRosterText(e.target.value)}
+                        placeholder="SURNAME, FIRST NAME M.I."
+                      />
+                    </div>
+
+                    <div className="form-field">
+                      <label>Excluded Holidays & Non-Deployment Dates (YYYY-MM-DD, one per line)</label>
+                      <textarea
+                        className="textarea"
+                        rows={4}
+                        value={schedExclusionsText}
+                        onChange={(e) => setSchedExclusionsText(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="card" style={{ background: "var(--surface-muted)" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: 10,
+                      }}
+                    >
+                      <h3 className="card-title" style={{ margin: 0 }}>
+                        2. HTE Slot Capacities & Workweek Calendars ({schedHteConfigs.length} HTEs)
+                      </h3>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => setShowAddHteModal(!showAddHteModal)}
+                        >
+                          <Plus size={13} />
+                          <span>{showAddHteModal ? "Cancel" : "Add HTE"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={handleSaveSchedulerHteConfigs}
+                          disabled={savingHteConfigs}
+                          title="Save current capacities and agencies as default for future cohorts"
+                        >
+                          <CheckCircle2 size={13} />
+                          <span>{savingHteConfigs ? "Saving..." : "Save as Defaults"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={handleResetSchedulerHteConfigs}
+                          title="Reset to standard defaults"
+                        >
+                          <span>Reset</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {showAddHteModal && (
+                      <form
+                        onSubmit={handleAddHteToScheduler}
+                        style={{
+                          background: "var(--surface)",
+                          border: "1px solid var(--border)",
+                          borderRadius: 6,
+                          padding: 10,
+                          marginBottom: 10,
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: 8,
+                          alignItems: "flex-end",
+                        }}
+                      >
+                        <div style={{ minWidth: 110 }}>
+                          <label style={{ fontSize: 11, fontWeight: 600, display: "block" }}>Setting</label>
+                          <select
+                            className="select"
+                            style={{ padding: "4px 8px" }}
+                            value={newHteSetting}
+                            onChange={(e) => setNewHteSetting(e.target.value)}
+                          >
+                            <option value="Clinical">Clinical</option>
+                            <option value="Counseling">Counseling</option>
+                            <option value="Educational">Educational</option>
+                            <option value="IO">IO</option>
+                          </select>
+                        </div>
+                        <div style={{ flex: 1, minWidth: 150 }}>
+                          <label style={{ fontSize: 11, fontWeight: 600, display: "block" }}>
+                            HTE Code / Partner Name
+                          </label>
+                          <input
+                            className="input"
+                            required
+                            placeholder="e.g. Clinical MindBridge"
+                            style={{ padding: "4px 8px" }}
+                            value={newHteCode}
+                            onChange={(e) => setNewHteCode(e.target.value)}
+                          />
+                        </div>
+                        <div style={{ width: 80 }}>
+                          <label style={{ fontSize: 11, fontWeight: 600, display: "block" }}>Daily Cap</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            className="input"
+                            style={{ padding: "4px 8px" }}
+                            value={newHteCap}
+                            onChange={(e) => setNewHteCap(Math.max(1, parseInt(e.target.value || "1", 10)))}
+                          />
+                        </div>
+                        <div style={{ minWidth: 110 }}>
+                          <label style={{ fontSize: 11, fontWeight: 600, display: "block" }}>Calendar</label>
+                          <select
+                            className="select"
+                            style={{ padding: "4px 8px" }}
+                            value={newHteWorkweek}
+                            onChange={(e) => setNewHteWorkweek(parseInt(e.target.value, 10))}
+                          >
+                            <option value={5}>5-day (Mon–Fri)</option>
+                            <option value={6}>6-day (Mon–Sat)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <button type="submit" className="btn btn-sm btn-primary">
+                            Add Partner
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    <div className="table-wrap" style={{ maxHeight: 420 }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Setting</th>
+                            <th>HTE Code</th>
+                            <th>Daily Cap</th>
+                            <th>1st Placement Cap</th>
+                            <th>Calendar</th>
+                            <th style={{ width: 45, textAlign: "center" }}>Act</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {schedHteConfigs.map((cfg, idx) => (
+                            <tr key={cfg.hte_code}>
+                              <td>
+                                <span className="badge badge-setting">{cfg.setting}</span>
+                              </td>
+                              <td>
+                                <strong>{cfg.hte_code}</strong>
+                              </td>
+                              <td>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={100}
+                                  className="input"
+                                  style={{ width: 70, padding: "4px 8px" }}
+                                  value={cfg.capacity}
+                                  onChange={(e) => {
+                                    const copy = [...schedHteConfigs];
+                                    copy[idx] = {
+                                      ...cfg,
+                                      capacity: Math.max(1, parseInt(e.target.value || "1", 10)),
+                                    };
+                                    setSchedHteConfigs(copy);
+                                  }}
+                                />
+                              </td>
+                              <td>
+                                {cfg.first_placement_capacity ? (
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={100}
+                                    className="input"
+                                    style={{ width: 70, padding: "4px 8px" }}
+                                    value={cfg.first_placement_capacity}
+                                    onChange={(e) => {
+                                      const copy = [...schedHteConfigs];
+                                      copy[idx] = {
+                                        ...cfg,
+                                        first_placement_capacity: Math.max(
+                                          1,
+                                          parseInt(e.target.value || "1", 10)
+                                        ),
+                                      };
+                                      setSchedHteConfigs(copy);
+                                    }}
+                                  />
+                                ) : (
+                                  <span style={{ color: "var(--text-muted)" }}>Same</span>
+                                )}
+                              </td>
+                              <td>
+                                <select
+                                  className="select"
+                                  style={{ padding: "4px 8px" }}
+                                  value={cfg.workweek_days}
+                                  onChange={(e) => {
+                                    const copy = [...schedHteConfigs];
+                                    copy[idx] = {
+                                      ...cfg,
+                                      workweek_days: parseInt(e.target.value, 10),
+                                    };
+                                    setSchedHteConfigs(copy);
+                                  }}
+                                >
+                                  <option value={5}>5-day (Mon–Fri)</option>
+                                  <option value={6}>6-day (Mon–Sat)</option>
+                                </select>
+                              </td>
+                              <td style={{ textAlign: "center" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ color: "var(--danger, #ef4444)", padding: "2px 6px" }}
+                                  title={`Remove ${cfg.hte_code} from cohort`}
+                                  onClick={() => handleRemoveHteFromScheduler(cfg.hte_code)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {generatedSchedule && (
+                <div className="card">
+                  <div className="stats-grid" style={{ marginBottom: 16 }}>
+                    <div className="stat-card">
+                      <div className="stat-label">Scheduled Cohort</div>
+                      <div className="stat-value">{generatedSchedule.student_count} Interns</div>
+                      <div className="stat-meta">
+                        {generatedSchedule.assignment_count} rotations • {generatedSchedule.group_count} groups
+                      </div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-label">Coverage & Max Completion</div>
+                      <div className="stat-value">{generatedSchedule.max_completion_date}</div>
+                      <div className="stat-meta">
+                        Target: {generatedSchedule.target_completion_date} ({generatedSchedule.on_time_student_count}/
+                        {generatedSchedule.student_count} on time)
+                      </div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-label">Daily Capacity Conflicts</div>
+                      <div className="stat-value">
+                        {generatedSchedule.audit.summary.daily_conflict_count}
+                      </div>
+                      <div className="stat-meta">
+                        {generatedSchedule.audit.summary.daily_conflict_count === 0
+                          ? "Zero daily HTE capacity or turnover conflicts"
+                          : `${generatedSchedule.audit.summary.turnover_conflict_count} turnover • ${generatedSchedule.audit.summary.multi_day_conflict_count} multi-day`}
+                      </div>
+                    </div>
+                    <div className="stat-card">
+                      <div className="stat-label">Total Hours & Workdays</div>
+                      <div className="stat-value">
+                        {generatedSchedule.audit.summary.total_scheduled_student_workdays.toLocaleString()} d
+                      </div>
+                      <div className="stat-meta">
+                        {generatedSchedule.audit.summary.total_required_hours.toLocaleString()} required hours
+                      </div>
+                    </div>
+                  </div>
+
+                  {editingSchedGroup && (
+                    <form
+                      onSubmit={handleAdjustGroupSubmit}
+                      className="card"
+                      style={{
+                        background: "var(--surface-muted)",
+                        marginBottom: 16,
+                        borderLeft: "4px solid var(--primary)",
+                      }}
+                    >
+                      <h3 className="card-title" style={{ marginBottom: 10 }}>
+                        Adjust Deployment Group: {editingSchedGroup.old_hte_code} (Start{" "}
+                        {editingSchedGroup.old_start_date})
+                      </h3>
+                      <div className="form-grid">
+                        <div className="form-field">
+                          <label>Reassign HTE ({editingSchedGroup.setting})</label>
+                          <select
+                            className="select"
+                            value={editingSchedGroup.new_hte_code}
+                            onChange={(e) =>
+                              setEditingSchedGroup({
+                                ...editingSchedGroup,
+                                new_hte_code: e.target.value,
+                              })
+                            }
+                          >
+                            {schedHteConfigs
+                              .filter((c) => c.setting === editingSchedGroup.setting)
+                              .map((c) => (
+                                <option key={c.hte_code} value={c.hte_code}>
+                                  {c.hte_code} (Cap {c.capacity})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                        <div className="form-field">
+                          <label>New Start Date (End date & downstream stages auto-recompute)</label>
+                          <input
+                            type="date"
+                            className="input"
+                            value={editingSchedGroup.new_start_date}
+                            onChange={(e) =>
+                              setEditingSchedGroup({
+                                ...editingSchedGroup,
+                                new_start_date: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+                        <button type="submit" className="btn btn-primary btn-sm">
+                          Apply Group Adjustment & Re-Audit
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setEditingSchedGroup(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="filter-bar" style={{ justifyContent: "space-between" }}>
+                    <div className="pill-tabs">
+                      <button
+                        className={`pill-tab ${schedSubTab === "groups" ? "active" : ""}`}
+                        onClick={() => setSchedSubTab("groups")}
+                      >
+                        Deployment Groups ({generatedSchedule.deployment_groups.length})
+                      </button>
+                      <button
+                        className={`pill-tab ${schedSubTab === "students" ? "active" : ""}`}
+                        onClick={() => setSchedSubTab("students")}
+                      >
+                        Student Completion & Paths ({generatedSchedule.student_summaries.length})
+                      </button>
+                      <button
+                        className={`pill-tab ${schedSubTab === "rotations" ? "active" : ""}`}
+                        onClick={() => setSchedSubTab("rotations")}
+                      >
+                        All Rotation Assignments ({generatedSchedule.assignments.length})
+                      </button>
+                      <button
+                        className={`pill-tab ${schedSubTab === "timeline" ? "active" : ""}`}
+                        onClick={() => setSchedSubTab("timeline")}
+                      >
+                        HTE Peak Occupancy Summary ({generatedSchedule.audit.hte_summaries.length})
+                      </button>
+                    </div>
+                  </div>
+
+                  {schedSubTab === "groups" && (
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Setting</th>
+                            <th>HTE Code</th>
+                            <th>Stages</th>
+                            <th>Deployment Span</th>
+                            <th>Assigned / Cap</th>
+                            <th>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {generatedSchedule.deployment_groups.map((g, i) => (
+                            <tr key={i}>
+                              <td>
+                                <span className="badge badge-setting">{g.setting}</span>
+                              </td>
+                              <td>
+                                <strong>{g.hte_code}</strong>
+                              </td>
+                              <td>Stage {g.rotation_stages.join(", ")}</td>
+                              <td>
+                                {g.start_date} → {g.end_date}
+                              </td>
+                              <td>
+                                <span
+                                  className={`badge ${
+                                    g.student_count <= g.capacity ? "badge-ready" : "badge-blocking"
+                                  }`}
+                                >
+                                  {g.student_count} / {g.capacity} interns
+                                </span>
+                              </td>
+                              <td>
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    setEditingSchedGroup({
+                                      setting: g.setting,
+                                      old_hte_code: g.hte_code,
+                                      old_start_date: g.start_date,
+                                      new_hte_code: g.hte_code,
+                                      new_start_date: g.start_date,
+                                      rotation_stage: g.rotation_stages[0] || null,
+                                    })
+                                  }
+                                >
+                                  Adjust HTE / Date
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {schedSubTab === "students" && (
+                    <div className="table-wrap" style={{ maxHeight: 540 }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>#</th>
+                            <th>Student Name</th>
+                            <th>Stage 1</th>
+                            <th>Stage 2</th>
+                            <th>Stage 3</th>
+                            <th>Stage 4</th>
+                            <th>Completion vs Target</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {generatedSchedule.student_summaries.map((stu) => (
+                            <tr key={stu.normalized_name}>
+                              <td>{stu.student_no}</td>
+                              <td>
+                                <strong>{stu.student_name}</strong>
+                              </td>
+                              {stu.rotations.map((r) => (
+                                <td key={r.rotation_stage} style={{ fontSize: 12 }}>
+                                  <strong>{r.hte_code}</strong>
+                                  <div style={{ color: "var(--text-secondary)" }}>
+                                    {r.start_date} → {r.end_date}
+                                  </div>
+                                </td>
+                              ))}
+                              <td>
+                                <span
+                                  className={`badge ${
+                                    stu.on_or_before_target ? "badge-ready" : "badge-warning"
+                                  }`}
+                                >
+                                  {stu.completion_date} ({stu.days_before_target >= 0 ? "+" : ""}
+                                  {stu.days_before_target}d)
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {schedSubTab === "rotations" && (
+                    <div className="table-wrap" style={{ maxHeight: 540 }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Plot Order</th>
+                            <th>Student No</th>
+                            <th>Student Name</th>
+                            <th>Stage</th>
+                            <th>Setting</th>
+                            <th>HTE Code</th>
+                            <th>Start Date</th>
+                            <th>End Date</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {generatedSchedule.assignments.map((a, idx) => (
+                            <tr key={idx}>
+                              <td>{a.plotting_order}</td>
+                              <td>{a.student_no}</td>
+                              <td>
+                                <strong>{a.student_name}</strong>
+                              </td>
+                              <td>Stage {a.rotation_stage}</td>
+                              <td>
+                                <span className="badge badge-setting">{a.setting}</span>
+                              </td>
+                              <td>{a.hte_code}</td>
+                              <td>{a.start_date}</td>
+                              <td>{a.end_date}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {schedSubTab === "timeline" && (
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Setting</th>
+                            <th>HTE Code</th>
+                            <th>Calendar</th>
+                            <th>Distinct Interns</th>
+                            <th>Active Workdays</th>
+                            <th>Peak Daily Occupancy</th>
+                            <th>Conflict Days</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {generatedSchedule.audit.hte_summaries.map((h) => (
+                            <tr key={h.hte_code}>
+                              <td>
+                                <span className="badge badge-setting">{h.setting}</span>
+                              </td>
+                              <td>
+                                <strong>{h.hte_code}</strong>
+                              </td>
+                              <td>{h.calendar_basis}</td>
+                              <td>{h.distinct_students_total}</td>
+                              <td>{h.active_workdays_count}</td>
+                              <td>
+                                <strong>
+                                  {h.peak_active_count} / {h.peak_capacity}
+                                </strong>{" "}
+                                {h.peak_date ? `(on ${h.peak_date})` : ""}
+                              </td>
+                              <td>
+                                <span
+                                  className={`badge ${
+                                    h.conflict_days_count === 0 ? "badge-ready" : "badge-blocking"
+                                  }`}
+                                >
+                                  {h.conflict_days_count} conflicts
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   )}
                 </div>
@@ -1731,6 +3480,63 @@ export function App() {
                             }
                           />
                         </div>
+
+                        <div className="form-field">
+                          <label>Daily Student Capacity</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            className="input"
+                            value={editingRecipient.capacity ?? 5}
+                            onChange={(e) =>
+                              setEditingRecipient({
+                                ...editingRecipient,
+                                capacity: Math.max(1, parseInt(e.target.value || "1", 10)),
+                              })
+                            }
+                          />
+                        </div>
+
+                        <div className="form-field">
+                          <label>Workweek Calendar</label>
+                          <select
+                            className="select"
+                            value={editingRecipient.workweek_days ?? 5}
+                            onChange={(e) =>
+                              setEditingRecipient({
+                                ...editingRecipient,
+                                workweek_days: parseInt(e.target.value, 10),
+                              })
+                            }
+                          >
+                            <option value={5}>5-day (Mon–Fri)</option>
+                            <option value={6}>6-day (Mon–Sat)</option>
+                          </select>
+                        </div>
+
+                        <div className="form-field" style={{ gridColumn: "1 / -1" }}>
+                          <label>Letter Template</label>
+                          <select
+                            className="select"
+                            value={editingRecipient.template_id || ""}
+                            onChange={(e) =>
+                              setEditingRecipient({
+                                ...editingRecipient,
+                                template_id: e.target.value || null,
+                              })
+                            }
+                          >
+                            <option value="">Default ({editingRecipient.setting} Baseline Template)</option>
+                            {templates
+                              .filter((t) => t.setting === editingRecipient.setting)
+                              .map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name} (v{t.version})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
                       </div>
 
                       {/* Thru Entries Editor */}
@@ -1872,14 +3678,28 @@ export function App() {
                             </td>
                             <td>
                               {r.roster_columns} col • {r.required_hours} hrs
+                              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                                Cap: {r.capacity ?? 5} • {r.workweek_days === 6 ? "6d (Mon–Sat)" : "5d (Mon–Fri)"}
+                              </div>
                             </td>
                             <td>
-                              <button
-                                className="btn btn-sm"
-                                onClick={() => setEditingRecipient(r)}
-                              >
-                                Edit
-                              </button>
+                              <div style={{ display: "flex", gap: 6 }}>
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={() => setEditingRecipient(r)}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ color: "var(--danger, #ef4444)", padding: "2px 6px" }}
+                                  title={`Delete or deactivate ${r.hte_code}`}
+                                  onClick={() => handleDeleteRecipient(r.hte_code)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -1893,7 +3713,7 @@ export function App() {
                 <div className="card">
                   <div className="card-header">
                     <div>
-                      <h2 className="card-title">Educational Setting Faculty Supervisors</h2>
+                      <h2 className="card-title">Educational UMTC Faculty Supervisors</h2>
                       <p className="card-desc">
                         Educational deployment periods are split by assigned faculty supervisor (60 required hours,
                         2-column numbered roster).
@@ -2014,7 +3834,7 @@ export function App() {
                 <div className="card">
                   <div className="card-header">
                     <div>
-                      <h2 className="card-title">Student-to-Faculty Supervisor Mappings (Educational Setting)</h2>
+                      <h2 className="card-title">Student-to-Faculty Supervisor Mappings (Educational UMTC)</h2>
                       <p className="card-desc">
                         Preserves approved student-to-faculty assignments. Missing mappings are flagged for manual
                         coordinator resolution — students are never auto-distributed or rebalanced.
@@ -2193,13 +4013,13 @@ export function App() {
               {samplePdfModalUrl && (
                 <div className="card">
                   <div className="card-header">
-                    <h3 className="card-title">Verified Sample Output PDF Preview</h3>
+                    <h3 className="card-title">Verified Template Output Preview (PDF)</h3>
                     <button className="btn btn-sm" onClick={() => setSamplePdfModalUrl(null)}>
                       Close Preview
                     </button>
                   </div>
                   <iframe
-                    title="Template Verified Sample PDF"
+                    title="Template Verified Preview PDF"
                     src={samplePdfModalUrl}
                     className="pdf-iframe"
                   />
@@ -2280,14 +4100,14 @@ export function App() {
                                 }
                               >
                                 <Eye size={13} />
-                                <span>Sample PDF</span>
+                                <span>Preview PDF</span>
                               </button>
                               <a
                                 href={`/api/templates/${t.id}/sample-docx`}
                                 download
                                 className="btn btn-sm"
                               >
-                                Sample .DOCX
+                                Preview .DOCX
                               </a>
                               <a
                                 href={`/api/templates/${t.id}/download-template`}

@@ -41,9 +41,23 @@ from backend.setup_service import (
     register_reference_docx_as_template,
     slugify_id,
 )
+from backend.audit_engine import DEFAULT_HTE_CONFIGS, audit_plan_daily_timeline
+from backend.diagnostics import diagnose_plan, diagnose_workbook_cells
+from backend.scheduler import (
+    adjust_schedule_group,
+    export_schedule_workbook,
+    generate_cohort_schedule,
+    get_scheduler_defaults,
+)
+from backend.repair_engine import repair_deployment_workbook
 from backend.seed_service import import_seed_if_needed
 from backend.template_engine import convert_docx_to_pdf
-from backend.validator import WorkbookValidationError, validate_deployment_workbook
+from backend.validator import (
+    WorkbookValidationError,
+    normalize_hte_code,
+    normalize_setting,
+    validate_deployment_workbook,
+)
 
 
 app = FastAPI(
@@ -79,6 +93,58 @@ class ActivatePlanRequest(BaseModel):
     plan_label: Optional[str] = None
 
 
+class AcknowledgeExceptionRequest(BaseModel):
+    hte_code: str
+    date: Optional[str] = "*"
+    reason: str = Field(default="Approved same-day cohort turnover arrangement.")
+    acknowledged_by: str = Field(default="BS Psychology OJT Coordinator")
+    revoke: bool = False
+
+
+class SchedulerGenerateRequest(BaseModel):
+    student_names: Optional[List[str]] = None
+    students: Optional[List[str]] = None
+    semester_start_date: str = "2026-09-24"
+    target_completion_date: str = "2027-01-31"
+    hte_configs: Optional[List[Dict[str, Any]]] = None
+    exclusion_dates: Optional[Any] = None
+    locked_assignments: Optional[List[Dict[str, Any]]] = None
+    locked_placements: Optional[List[Dict[str, Any]]] = None
+    required_hte_overrides: Optional[Dict[str, Dict[str, str]]] = None
+    preferred_hte_overrides: Optional[Dict[str, Dict[str, str]]] = None
+    plan_label: str = "Balanced Cohort Deployment Plan"
+
+
+class SchedulerAdjustRequest(BaseModel):
+    schedule: Optional[Dict[str, Any]] = None
+    assignments: Optional[List[Dict[str, Any]]] = None
+    target_setting: Optional[str] = None
+    setting: Optional[str] = None
+    target_hte_code: Optional[str] = None
+    old_hte_code: Optional[str] = None
+    old_start_date: str = ""
+    old_end_date: Optional[str] = None
+    new_hte_code: Optional[str] = None
+    new_start_date: Optional[str] = None
+    rotation_stage: Optional[int] = None
+    hte_configs: Optional[List[Dict[str, Any]]] = None
+    exclusion_dates: Optional[Any] = None
+    target_completion_date: str = "2027-01-31"
+    cascade_downstream: bool = True
+
+
+class SchedulerExportWorkbookRequest(BaseModel):
+    schedule: Optional[Dict[str, Any]] = None
+    assignments: Optional[List[Dict[str, Any]]] = None
+    plan_label: str = "Balanced Cohort Deployment Plan"
+    target_completion_date: str = "2027-01-31"
+    hte_configs: Optional[List[Dict[str, Any]]] = None
+    exclusion_dates: Optional[Any] = None
+    import_as_plan: bool = False
+    activate_immediately: bool = False
+    auto_activate: bool = False
+
+
 class ImportWorkbookPathRequest(BaseModel):
     workbook_path: str
     plan_label: Optional[str] = None
@@ -112,7 +178,7 @@ class ThruEntryModel(BaseModel):
 class RecipientUpsertRequest(BaseModel):
     setting: str
     hte_code: str
-    folder_name: str
+    folder_name: str = ""
     institution_name: str
     recipient_name: str
     recipient_title: str
@@ -122,6 +188,12 @@ class RecipientUpsertRequest(BaseModel):
     salutation: str
     greeting_line: str = ""
     roster_columns: int = 2
+    template_id: Optional[str] = None
+    capacity: int = 5
+    workweek_days: int = 5
+    first_placement_capacity: Optional[int] = None
+    first_placement_cutoff: Optional[str] = None
+    is_active: bool = True
 
 
 class FacultyUpsertRequest(BaseModel):
@@ -188,10 +260,13 @@ def _persist_validated_workbook(
     with db_session() as conn:
         prev_plan = _get_active_or_latest_plan_for_diff(conn)
 
+    ack_exceptions = get_setting("acknowledged_turnover_exceptions", [])
+
     val_result = validate_deployment_workbook(
         workbook_path=temp_or_source_path,
         source_filename=original_filename,
         previous_plan_data=prev_plan,
+        acknowledged_exceptions=ack_exceptions,
     )
 
     now = utc_now_iso()
@@ -661,27 +736,39 @@ def view_or_download_letter_pdf(letter_id: str) -> FileResponse:
 # ---------------------------------------------------------------------------
 
 @app.get("/api/recipients")
-def list_recipients() -> Dict[str, Any]:
+def list_recipients(include_inactive: bool = False) -> Dict[str, Any]:
     init_db()
     with db_session() as conn:
-        rows = conn.execute(
-            "SELECT * FROM recipients WHERE setting != 'Educational' ORDER BY setting, hte_code"
-        ).fetchall()
+        if include_inactive:
+            rows = conn.execute(
+                "SELECT * FROM recipients WHERE setting != 'Educational' ORDER BY setting, hte_code"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM recipients WHERE setting != 'Educational' AND is_active = 1 ORDER BY setting, hte_code"
+            ).fetchall()
     return {"recipients": [row_to_dict(r) for r in rows]}
 
 
 @app.post("/api/recipients")
 def upsert_recipient(req: RecipientUpsertRequest) -> Dict[str, Any]:
+    init_db()
     rec_id = f"rec_{slugify_id(req.hte_code)}"
     req_hours = REQUIRED_HOURS.get(req.setting, 120)
     now = utc_now_iso()
     thru_json = json.dumps([t.model_dump() for t in req.thru_entries])
     addr_json = json.dumps(req.address_lines)
+    folder_name = req.folder_name.strip() if req.folder_name else f"{req.setting} - {req.hte_code}"
 
     with db_session() as conn:
         existing = conn.execute("SELECT * FROM recipients WHERE hte_code = ?", (req.hte_code,)).fetchone()
-        tpl_id = existing["template_id"] if existing else None
+        tpl_id = req.template_id if req.template_id is not None else (existing["template_id"] if existing else None)
         duties = existing["duties_variant"] if existing else ""
+        cap = int(req.capacity or 5)
+        ww = int(req.workweek_days or 5)
+        fp_cap = int(req.first_placement_capacity) if req.first_placement_capacity else None
+        fp_cut = req.first_placement_cutoff
+        is_act = 1 if req.is_active else 0
 
         conn.execute(
             """
@@ -689,8 +776,10 @@ def upsert_recipient(req: RecipientUpsertRequest) -> Dict[str, Any]:
                 id, setting, hte_code, folder_name, institution_name,
                 recipient_name, recipient_title, department_or_office,
                 address_lines_json, thru_entries_json, salutation, greeting_line,
-                roster_columns, required_hours, duties_variant, template_id, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                roster_columns, required_hours, duties_variant, template_id,
+                capacity, workweek_days, first_placement_capacity, first_placement_cutoff,
+                is_active, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(hte_code) DO UPDATE SET
                 setting = excluded.setting,
                 folder_name = excluded.folder_name,
@@ -704,13 +793,19 @@ def upsert_recipient(req: RecipientUpsertRequest) -> Dict[str, Any]:
                 greeting_line = excluded.greeting_line,
                 roster_columns = excluded.roster_columns,
                 required_hours = excluded.required_hours,
+                template_id = excluded.template_id,
+                capacity = excluded.capacity,
+                workweek_days = excluded.workweek_days,
+                first_placement_capacity = excluded.first_placement_capacity,
+                first_placement_cutoff = excluded.first_placement_cutoff,
+                is_active = excluded.is_active,
                 updated_at = excluded.updated_at
             """,
             (
                 rec_id,
                 req.setting,
                 req.hte_code,
-                req.folder_name,
+                folder_name,
                 req.institution_name,
                 req.recipient_name,
                 req.recipient_title,
@@ -723,11 +818,51 @@ def upsert_recipient(req: RecipientUpsertRequest) -> Dict[str, Any]:
                 req_hours,
                 duties,
                 tpl_id,
+                cap,
+                ww,
+                fp_cap,
+                fp_cut,
+                is_act,
                 now,
             ),
         )
         updated = conn.execute("SELECT * FROM recipients WHERE hte_code = ?", (req.hte_code,)).fetchone()
     return row_to_dict(updated)
+
+
+@app.delete("/api/recipients/{hte_code}")
+def delete_recipient(hte_code: str) -> Dict[str, Any]:
+    init_db()
+    norm_code = normalize_hte_code(hte_code)
+    with db_session() as conn:
+        asgn_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM plan_assignments WHERE hte_code = ? OR hte_code = ?",
+            (hte_code, norm_code),
+        ).fetchone()["c"]
+
+        if asgn_count > 0:
+            # Soft delete / archive to protect historical plan assignments
+            conn.execute(
+                "UPDATE recipients SET is_active = 0, updated_at = ? WHERE hte_code = ? OR hte_code = ?",
+                (utc_now_iso(), hte_code, norm_code),
+            )
+            return {
+                "success": True,
+                "action": "deactivated",
+                "message": f"HTE '{hte_code}' is referenced in {asgn_count} assignment(s); archived and deactivated.",
+                "hte_code": hte_code,
+            }
+        else:
+            conn.execute(
+                "DELETE FROM recipients WHERE hte_code = ? OR hte_code = ?",
+                (hte_code, norm_code),
+            )
+            return {
+                "success": True,
+                "action": "deleted",
+                "message": f"HTE '{hte_code}' permanently deleted.",
+                "hte_code": hte_code,
+            }
 
 
 @app.get("/api/faculty")
@@ -1041,7 +1176,578 @@ def update_settings_endpoint(req: UpdateSettingsRequest) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 8. Serve Built Frontend Bundle (Production Mode)
+# 8. Daily Cumulative Capacity Audit, Cross-Sheet Diagnostics & Schedule Designer
+# ---------------------------------------------------------------------------
+
+@app.get("/api/plans/{plan_id}/audit-timeline")
+def get_plan_audit_timeline(plan_id: str) -> Dict[str, Any]:
+    init_db()
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found.")
+        a_rows = conn.execute(
+            "SELECT * FROM plan_assignments WHERE plan_id = ? ORDER BY student_no, rotation_stage",
+            (plan_id,),
+        ).fetchall()
+        g_rows = conn.execute(
+            "SELECT * FROM deployment_groups WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchall()
+
+    assignments = [dict(r) for r in a_rows]
+    hte_caps: Dict[str, Any] = {}
+    for g in g_rows:
+        if g["capacity"] is not None:
+            entry = hte_caps.setdefault(g["hte_code"], {"capacity": int(g["capacity"]), "date_overrides": []})
+            entry["date_overrides"].append(
+                {
+                    "start": g["start_date"],
+                    "end": g["end_date"],
+                    "capacity": int(g["capacity"]),
+                }
+            )
+            entry["capacity"] = int(g["capacity"])
+
+    ack_exceptions = get_setting("acknowledged_turnover_exceptions", [])
+    audit = audit_plan_daily_timeline(
+        assignments=assignments,
+        hte_capacities=hte_caps if hte_caps else None,
+        acknowledged_exceptions=ack_exceptions,
+    )
+    return {
+        "plan_id": plan_id,
+        "plan_label": row["plan_label"],
+        "acknowledged_exceptions": ack_exceptions,
+        **audit,
+    }
+
+
+@app.post("/api/plans/{plan_id}/acknowledge-exception")
+def acknowledge_plan_turnover_exception(plan_id: str, req: AcknowledgeExceptionRequest) -> Dict[str, Any]:
+    init_db()
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found.")
+
+    from backend.validator import normalize_hte_code
+
+    canon_hte = normalize_hte_code(req.hte_code)
+    target_date = (req.date or "*").strip()
+    existing: List[Dict[str, Any]] = get_setting("acknowledged_turnover_exceptions", [])
+    filtered = [
+        item
+        for item in existing
+        if not (normalize_hte_code(item.get("hte_code", "")) == canon_hte and item.get("date") == target_date)
+    ]
+
+    if not req.revoke:
+        filtered.append(
+            {
+                "hte_code": canon_hte,
+                "date": target_date,
+                "reason": req.reason.strip() or "Approved same-day cohort turnover arrangement.",
+                "acknowledged_by": req.acknowledged_by.strip() or "BS Psychology OJT Coordinator",
+                "acknowledged_at": utc_now_iso(),
+            }
+        )
+
+    set_setting("acknowledged_turnover_exceptions", filtered)
+
+    # Re-validate stored workbook if available so findings & warning counts stay synchronized
+    wb_path = Path(row["stored_workbook_path"])
+    if wb_path.is_file():
+        try:
+            val_res = validate_deployment_workbook(
+                workbook_path=wb_path,
+                source_filename=row["source_filename"],
+                acknowledged_exceptions=filtered,
+            )
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    UPDATE plans
+                    SET blocking_count = ?, warning_count = ?, info_count = ?,
+                        findings_json = ?, sheet_summary_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        val_res["blocking_count"],
+                        val_res["warning_count"],
+                        val_res["info_count"],
+                        json.dumps(val_res["findings"]),
+                        json.dumps(val_res["sheet_summary"]),
+                        plan_id,
+                    ),
+                )
+        except Exception:
+            pass
+
+    updated_plan = get_plan_detail(plan_id)
+    timeline_res = get_plan_audit_timeline(plan_id)
+    return {
+        "plan": updated_plan,
+        "daily_audit": timeline_res,
+        **timeline_res,
+    }
+
+
+@app.get("/api/plans/{plan_id}/diagnostics")
+def get_plan_cell_diagnostics(plan_id: str) -> Dict[str, Any]:
+    init_db()
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found.")
+        a_rows = conn.execute(
+            """
+            SELECT student_no, student_name, normalized_name, rotation_stage,
+                   setting, hte_code, start_date, end_date, plotting_order
+            FROM plan_assignments
+            WHERE plan_id = ?
+            ORDER BY student_no, rotation_stage
+            """,
+            (plan_id,),
+        ).fetchall()
+
+    ack_exceptions = get_setting("acknowledged_turnover_exceptions", [])
+    stored_path = row["stored_workbook_path"]
+    wb_path = Path(stored_path) if stored_path else None
+    try:
+        if wb_path and wb_path.is_file():
+            report = diagnose_workbook_cells(
+                workbook_path=wb_path,
+                source_filename=row["source_filename"],
+                acknowledged_exceptions=ack_exceptions,
+            )
+        else:
+            report = diagnose_plan(
+                plan_data={
+                    "source_filename": row["source_filename"],
+                    "assignments": [dict(r) for r in a_rows],
+                },
+                acknowledged_exceptions=ack_exceptions,
+            )
+        return {
+            "plan_id": plan_id,
+            "plan_label": row["plan_label"],
+            **report,
+        }
+    except WorkbookValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/plans/{plan_id}/download-workbook")
+def download_plan_workbook(plan_id: str) -> FileResponse:
+    init_db()
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Plan not found.")
+    wb_path = Path(row["stored_workbook_path"])
+    if not wb_path.is_file():
+        raise HTTPException(status_code=404, detail="Stored workbook missing on disk.")
+    return FileResponse(
+        wb_path,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=row["source_filename"],
+    )
+
+
+@app.post("/api/plans/{plan_id}/repair")
+def repair_plan_endpoint(plan_id: str) -> Dict[str, Any]:
+    init_db()
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Plan '{plan_id}' not found.")
+        stored_path = row["stored_workbook_path"]
+        if not stored_path or not Path(stored_path).is_file():
+            raise HTTPException(status_code=404, detail="Stored workbook file missing on disk.")
+
+    wb_path = Path(stored_path)
+    try:
+        repair_result = repair_deployment_workbook(
+            workbook_path=wb_path,
+            output_path=wb_path,
+            custom_plan_label=row["plan_label"],
+            auto_acknowledge_turnover=True,
+        )
+    except WorkbookValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Re-validate repaired workbook and update database records
+    ack_exceptions = get_setting("acknowledged_turnover_exceptions", []) or []
+    val_result = validate_deployment_workbook(
+        workbook_path=wb_path,
+        source_filename=row["source_filename"],
+        acknowledged_exceptions=ack_exceptions,
+    )
+
+    new_status = "blocked" if val_result["blocking_count"] > 0 else (
+        "active" if row["status"] == "active" else "pending_review"
+    )
+
+    now = utc_now_iso()
+    with db_session() as conn:
+        conn.execute(
+            """
+            UPDATE plans
+            SET file_hash = ?, coverage_start = ?, coverage_end = ?,
+                student_count = ?, assignment_count = ?, group_count = ?,
+                blocking_count = ?, warning_count = ?, info_count = ?,
+                status = ?, findings_json = ?, narrative_rules_json = ?,
+                diff_json = ?, sheet_summary_json = ?
+            WHERE id = ?
+            """,
+            (
+                val_result["file_hash"],
+                val_result["coverage_start"],
+                val_result["coverage_end"],
+                val_result["student_count"],
+                val_result["assignment_count"],
+                val_result["group_count"],
+                val_result["blocking_count"],
+                val_result["warning_count"],
+                val_result["info_count"],
+                new_status,
+                json.dumps(val_result["findings"]),
+                json.dumps(val_result["narrative_rules"]),
+                json.dumps(val_result["diff"]),
+                json.dumps(val_result["sheet_summary"]),
+                plan_id,
+            ),
+        )
+
+        conn.execute("DELETE FROM plan_assignments WHERE plan_id = ?", (plan_id,))
+        for a in val_result["assignments"]:
+            conn.execute(
+                """
+                INSERT INTO plan_assignments (
+                    plan_id, student_no, student_name, normalized_name,
+                    rotation_stage, setting, hte_code, start_date, end_date, plotting_order
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    plan_id,
+                    a["student_no"],
+                    a["student_name"],
+                    a["normalized_name"],
+                    a["rotation_stage"],
+                    a["setting"],
+                    a["hte_code"],
+                    a["start_date"],
+                    a["end_date"],
+                    a["plotting_order"],
+                ),
+            )
+
+        conn.execute("DELETE FROM deployment_groups WHERE plan_id = ?", (plan_id,))
+        for g in val_result["deployment_groups"]:
+            gid = f"{plan_id}:{g['setting']}:{g['hte_code']}:{g['start_date']}:{g['end_date']}"
+            conn.execute(
+                """
+                INSERT INTO deployment_groups (
+                    id, plan_id, setting, hte_code, start_date, end_date,
+                    rotation_stages_json, student_count, capacity, roster_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    gid,
+                    plan_id,
+                    g["setting"],
+                    g["hte_code"],
+                    g["start_date"],
+                    g["end_date"],
+                    json.dumps(g["rotation_stages"]),
+                    g["student_count"],
+                    g["capacity"],
+                    json.dumps(g["roster"]),
+                ),
+            )
+
+        updated_row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+        updated_plan = row_to_dict(updated_row)
+
+    return {
+        "success": repair_result["success"],
+        "plan": updated_plan,
+        "repair_report": repair_result,
+    }
+
+
+@app.post("/api/plans/repair-upload")
+async def repair_uploaded_workbook(
+    file: UploadFile = File(...),
+    plan_label: Optional[str] = Form(default=None),
+) -> Dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="Please upload a valid Excel (.xlsx) deployment workbook.")
+
+    data_dir = get_data_dir()
+    temp_path = data_dir / "workbooks" / f"temp_repair_{uuid.uuid4().hex[:10]}.xlsx"
+    try:
+        content = await file.read()
+        temp_path.write_bytes(content)
+        repair_res = repair_deployment_workbook(temp_path, temp_path, custom_plan_label=plan_label)
+        plan = _persist_validated_workbook(temp_path, file.filename, plan_label)
+        return {
+            "success": repair_res["success"],
+            "plan": plan,
+            "repair_report": repair_res,
+        }
+    except WorkbookValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        if temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+
+
+@app.get("/api/plans/{plan_id}/download-repaired-workbook")
+def download_repaired_plan_workbook(plan_id: str) -> FileResponse:
+    return download_plan_workbook(plan_id)
+
+
+class SaveHteConfigsRequest(BaseModel):
+    hte_configs: List[Dict[str, Any]]
+
+
+@app.get("/api/scheduler/defaults")
+def get_scheduler_defaults_endpoint() -> Dict[str, Any]:
+    init_db()
+    defaults = get_scheduler_defaults()
+    with db_session() as conn:
+        active_row = conn.execute(
+            "SELECT * FROM plans WHERE status = 'active' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        if not active_row:
+            active_row = conn.execute("SELECT * FROM plans ORDER BY created_at DESC LIMIT 1").fetchone()
+        active_students: List[str] = []
+        if active_row:
+            s_rows = conn.execute(
+                "SELECT DISTINCT student_no, student_name FROM plan_assignments WHERE plan_id = ? ORDER BY student_no, student_name",
+                (active_row["id"],),
+            ).fetchall()
+            active_students = [r["student_name"] for r in s_rows]
+
+        db_rec_rows = conn.execute(
+            "SELECT setting, hte_code, capacity, workweek_days, first_placement_capacity, first_placement_cutoff, is_active FROM recipients WHERE is_active = 1 ORDER BY setting, hte_code"
+        ).fetchall()
+        if db_rec_rows:
+            db_configs = []
+            has_educ = False
+            for r in db_rec_rows:
+                cfg = {
+                    "setting": r["setting"],
+                    "hte_code": r["hte_code"],
+                    "capacity": int(r["capacity"] or 5),
+                    "workweek_days": int(r["workweek_days"] or 5),
+                    "first_placement_capacity": int(r["first_placement_capacity"]) if r["first_placement_capacity"] else None,
+                    "first_placement_cutoff": r["first_placement_cutoff"],
+                }
+                if r["setting"] == "Educational":
+                    has_educ = True
+                db_configs.append(cfg)
+            if not has_educ:
+                db_configs.append({"setting": "Educational", "hte_code": "Educational UMTC", "capacity": 51, "workweek_days": 5})
+            present_settings = {c["setting"] for c in db_configs}
+            for d in DEFAULT_HTE_CONFIGS:
+                if d["setting"] not in present_settings:
+                    db_configs.append(dict(d))
+                    present_settings.add(d["setting"])
+            defaults["hte_configs"] = db_configs
+
+    return {
+        **defaults,
+        "active_plan_id": active_row["id"] if active_row else None,
+        "active_plan_label": active_row["plan_label"] if active_row else None,
+        "active_plan_students": active_students,
+    }
+
+
+@app.post("/api/scheduler/hte-configs")
+def save_scheduler_hte_configs(req: SaveHteConfigsRequest) -> Dict[str, Any]:
+    init_db()
+    now = utc_now_iso()
+    saved: List[str] = []
+    with db_session() as conn:
+        for cfg in req.hte_configs:
+            setting = normalize_setting(cfg.get("setting", ""))
+            hte_code = normalize_hte_code(cfg.get("hte_code", ""))
+            if not setting or not hte_code:
+                continue
+            cap = int(cfg.get("capacity", 5))
+            ww = int(cfg.get("workweek_days", 5))
+            fp_cap = int(cfg["first_placement_capacity"]) if cfg.get("first_placement_capacity") else None
+            fp_cut = cfg.get("first_placement_cutoff")
+            is_act = 1 if cfg.get("is_active", True) else 0
+
+            existing = conn.execute("SELECT * FROM recipients WHERE hte_code = ?", (hte_code,)).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE recipients
+                    SET setting = ?,
+                        capacity = ?,
+                        workweek_days = ?,
+                        first_placement_capacity = ?,
+                        first_placement_cutoff = ?,
+                        is_active = ?,
+                        updated_at = ?
+                    WHERE hte_code = ?
+                    """,
+                    (setting, cap, ww, fp_cap, fp_cut, is_act, now, hte_code),
+                )
+            else:
+                rec_id = f"rec_{slugify_id(hte_code)}"
+                conn.execute(
+                    """
+                    INSERT INTO recipients (
+                        id, setting, hte_code, folder_name, institution_name,
+                        recipient_name, recipient_title, department_or_office,
+                        address_lines_json, thru_entries_json, salutation, greeting_line,
+                        roster_columns, required_hours, duties_variant, template_id,
+                        capacity, workweek_days, first_placement_capacity, first_placement_cutoff,
+                        is_active, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec_id, setting, hte_code, f"{setting} - {hte_code}", hte_code,
+                        "Head of Office / Director", "Head / Supervisor", "",
+                        "[]", "[]", "Dear Sir/Ma'am:", "",
+                        2, REQUIRED_HOURS.get(setting, 120), "", None,
+                        cap, ww, fp_cap, fp_cut, is_act, now,
+                    ),
+                )
+            saved.append(hte_code)
+        conn.execute(
+            """
+            INSERT INTO settings (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            ("scheduler_custom_hte_configs", json.dumps(req.hte_configs), now),
+        )
+    return {"success": True, "saved_count": len(saved), "saved_htes": saved}
+
+
+@app.post("/api/scheduler/generate")
+def generate_schedule_endpoint(req: SchedulerGenerateRequest) -> Dict[str, Any]:
+    try:
+        return generate_cohort_schedule(
+            student_names=req.student_names,
+            students=req.students,
+            semester_start_date=req.semester_start_date,
+            target_completion_date=req.target_completion_date,
+            hte_configs=req.hte_configs,
+            exclusion_dates=req.exclusion_dates,
+            locked_assignments=req.locked_assignments,
+            locked_placements=req.locked_placements,
+            required_hte_overrides=req.required_hte_overrides,
+            preferred_hte_overrides=req.preferred_hte_overrides,
+            plan_label=req.plan_label,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/scheduler/adjust")
+def adjust_schedule_endpoint(req: SchedulerAdjustRequest) -> Dict[str, Any]:
+    try:
+        return adjust_schedule_group(
+            schedule=req.schedule,
+            assignments=req.assignments,
+            target_setting=req.target_setting,
+            setting=req.setting,
+            target_hte_code=req.target_hte_code,
+            old_hte_code=req.old_hte_code,
+            old_start_date=req.old_start_date,
+            old_end_date=req.old_end_date,
+            new_hte_code=req.new_hte_code,
+            new_start_date=req.new_start_date,
+            rotation_stage=req.rotation_stage,
+            hte_configs=req.hte_configs,
+            exclusion_dates=req.exclusion_dates,
+            target_completion_date=req.target_completion_date,
+            cascade_downstream=req.cascade_downstream,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/scheduler/export-workbook")
+def export_schedule_workbook_endpoint(req: SchedulerExportWorkbookRequest) -> Dict[str, Any]:
+    eff_assignments = req.assignments or (req.schedule.get("assignments") if req.schedule else None)
+    if not eff_assignments:
+        raise HTTPException(status_code=400, detail="No schedule assignments provided to export.")
+    eff_label = (
+        (req.schedule.get("plan_label") if req.schedule else None)
+        or req.plan_label
+        or "balanced_cohort_plan"
+    )
+    eff_target_date = (
+        (req.schedule.get("target_completion_date") if req.schedule else None)
+        or req.target_completion_date
+    )
+    eff_htes = req.hte_configs or (req.schedule.get("hte_configs") if req.schedule else None)
+    eff_exclusions = req.exclusion_dates or (req.schedule.get("exclusion_dates") if req.schedule else None)
+    should_activate = req.activate_immediately or req.auto_activate
+
+    data_dir = get_data_dir()
+    safe_stem = slugify_id(eff_label)
+    filename = f"Schedule_{safe_stem}_{uuid.uuid4().hex[:6]}.xlsx"
+    out_path = data_dir / "workbooks" / filename
+
+    try:
+        export_schedule_workbook(
+            target_path=out_path,
+            assignments=eff_assignments,
+            plan_label=eff_label,
+            target_completion_date=eff_target_date,
+            hte_configs=eff_htes,
+            exclusion_dates=eff_exclusions,
+        )
+        imported_plan = None
+        if req.import_as_plan:
+            imported_plan = _persist_validated_workbook(out_path, filename, eff_label)
+            if should_activate and imported_plan["blocking_count"] == 0:
+                imported_plan = activate_plan(
+                    imported_plan["id"],
+                    ActivatePlanRequest(
+                        acknowledged=True,
+                        acknowledged_by="Schedule Designer",
+                        plan_label=eff_label,
+                    ),
+                )
+
+        return {
+            "filename": filename,
+            "workbook_path": str(out_path),
+            "download_url": f"/api/scheduler/download/{filename}",
+            "imported_plan": imported_plan,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/scheduler/download/{filename}")
+def download_scheduler_workbook(filename: str) -> FileResponse:
+    safe_name = Path(filename).name
+    target = get_data_dir() / "workbooks" / safe_name
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Generated workbook file not found.")
+    return FileResponse(
+        target,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=safe_name,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. Serve Built Frontend Bundle (Production Mode)
 # ---------------------------------------------------------------------------
 
 FRONTEND_DIST = get_resource_root() / "frontend" / "dist"

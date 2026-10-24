@@ -130,6 +130,11 @@ export interface RecipientProfile {
   required_hours: number;
   duties_variant: string;
   template_id: string | null;
+  capacity?: number;
+  workweek_days?: number;
+  first_placement_capacity?: number | null;
+  first_placement_cutoff?: string | null;
+  is_active?: boolean;
   updated_at: string;
 }
 
@@ -263,3 +268,288 @@ export interface OverviewResponse {
   };
   required_hours: Record<string, number>;
 }
+
+export interface DailyCohortBreakdown {
+  rotation_stage: number;
+  start_date: string;
+  end_date: string;
+  student_count: number;
+  students: string[];
+  is_ending_today?: boolean;
+  is_starting_today?: boolean;
+}
+
+export interface DailyConflictWitness {
+  id: string;
+  setting: string;
+  hte_code: string;
+  date: string;
+  day_of_week: string;
+  active_count: number;
+  capacity: number;
+  overage: number;
+  is_turnover_day: boolean;
+  outgoing_count: number;
+  incoming_count: number;
+  acknowledged: boolean;
+  acknowledged_by: string | null;
+  acknowledged_at: string | null;
+  acknowledged_reason: string | null;
+  cohorts: DailyCohortBreakdown[];
+  explanation: string;
+}
+
+export interface SafeMultiCohortOverlap {
+  setting: string;
+  hte_code: string;
+  overlap_start: string;
+  overlap_end: string;
+  overlap_workdays: number;
+  combined_active_count: number;
+  capacity: number;
+  cohorts: Array<{
+    rotation_stage: number;
+    start_date: string;
+    end_date: string;
+    student_count: number;
+  }>;
+}
+
+export interface HteDailySeriesPoint {
+  date: string;
+  day_of_week: string;
+  active_count: number;
+  capacity: number;
+  overage: number;
+  status: "ok" | "safe_overlap" | "turnover_conflict" | "capacity_conflict" | "acknowledged_turnover" | "acknowledged_override";
+  is_turnover_day: boolean;
+  acknowledged: boolean;
+  cohort_count: number;
+  cohorts: DailyCohortBreakdown[];
+}
+
+export interface HteTimelineSummary {
+  setting: string;
+  hte_code: string;
+  calendar_basis: string;
+  default_capacity: number;
+  distinct_students_total: number;
+  active_workdays_count: number;
+  total_student_workdays: number;
+  peak_active_count: number;
+  peak_capacity: number;
+  peak_date: string | null;
+  conflict_days_count: number;
+  unacknowledged_conflict_days_count: number;
+  turnover_days_count: number;
+  safe_overlap_days_count: number;
+  daily_series: HteDailySeriesPoint[];
+}
+
+export interface DailyAuditReport {
+  plan_id?: string;
+  plan_label?: string;
+  summary: {
+    student_count: number;
+    assignment_count: number;
+    coverage_start: string | null;
+    coverage_end: string | null;
+    total_scheduled_student_workdays: number;
+    total_required_hours: number;
+    daily_conflict_count: number;
+    unacknowledged_conflict_count: number;
+    acknowledged_conflict_count: number;
+    turnover_conflict_count: number;
+    multi_day_conflict_count: number;
+    safe_overlap_days_count: number;
+    safe_overlap_spans_count?: number;
+    workday_mismatch_count: number;
+    student_chronology_issue_count: number;
+    status: "pass" | "turnover_warning" | "conflict";
+  };
+  daily_conflicts: DailyConflictWitness[];
+  safe_multi_cohort_overlaps: SafeMultiCohortOverlap[];
+  workday_issues: Array<Record<string, any>>;
+  student_chronology_issues: Array<Record<string, any>>;
+  hte_summaries: HteTimelineSummary[];
+  exclusion_dates: Array<{ date: string; label: string }>;
+}
+
+export interface ReconciliationIdentityCheck {
+  check_id: string;
+  label: string;
+  status: "passed" | "warning" | "failed";
+  expected: string;
+  actual: string;
+  cell_range: string;
+  explanation: string;
+}
+
+export interface CellDiagnosticItem {
+  id: string;
+  severity: "blocking" | "warning" | "info";
+  category: string;
+  code: string;
+  sheet: string;
+  cell_coordinate: string;
+  rc_coordinate: string;
+  row: number;
+  col: number;
+  formula: string | null;
+  current_value: string;
+  expected_value: string;
+  root_cause: string;
+  suggested_fix: string;
+  related_coordinates: string[];
+}
+
+export interface CellDiagnosticsReport {
+  plan_id: string;
+  plan_label: string;
+  summary: {
+    source_filename: string;
+    total_diagnostics: number;
+    blocking_count: number;
+    warning_count: number;
+    info_count: number;
+    sheets_inspected: Array<{
+      role: string;
+      sheet_name: string;
+      max_row: number;
+      max_column: number;
+    }>;
+    control_totals: {
+      student_count: number;
+      assignment_count: number;
+      required_hours_total: number;
+      scheduled_workdays_total: number;
+      unique_stage_groups: number;
+      unique_hte_spans: number;
+      max_completion_date: string | null;
+      target_completion_date: string;
+      stage_setting_matrix: Record<string, Record<string, number>>;
+    };
+  };
+  reconciliation_checks: ReconciliationIdentityCheck[];
+  cell_diagnostics: CellDiagnosticItem[];
+  daily_audit: DailyAuditReport;
+}
+
+export interface HteSchedulerConfig {
+  setting: string;
+  hte_code: string;
+  capacity: number;
+  first_placement_capacity?: number | null;
+  first_placement_cutoff?: string | null;
+  workweek_days: number;
+  earliest_start_date?: string | null;
+  is_active?: boolean;
+}
+
+export interface SchedulerDefaultsResponse {
+  semester_start_date: string;
+  target_completion_date: string;
+  required_workdays: Record<string, number>;
+  required_hours: Record<string, number>;
+  preferred_paths: Record<string, string[]>;
+  hte_configs: HteSchedulerConfig[];
+  exclusion_dates: Array<{ date: string; label: string }>;
+  active_plan_id: string | null;
+  active_plan_label: string | null;
+  active_plan_students: string[];
+}
+
+export interface GeneratedScheduleResponse {
+  plan_label: string;
+  semester_start_date: string;
+  target_completion_date: string;
+  coverage_start: string;
+  coverage_end: string;
+  max_completion_date: string;
+  student_count: number;
+  assignment_count: number;
+  group_count: number;
+  on_time_student_count: number;
+  late_student_count: number;
+  all_on_or_before_target: boolean;
+  assignments: Array<{
+    student_no: number;
+    student_name: string;
+    normalized_name: string;
+    rotation_stage: number;
+    setting: string;
+    hte_code: string;
+    start_date: string;
+    end_date: string;
+    plotting_order: number;
+    locked: boolean;
+  }>;
+  deployment_groups: Array<{
+    setting: string;
+    hte_code: string;
+    start_date: string;
+    end_date: string;
+    rotation_stages: number[];
+    student_count: number;
+    capacity: number;
+    roster: RosterItem[];
+  }>;
+  student_summaries: Array<{
+    student_no: number;
+    student_name: string;
+    normalized_name: string;
+    completion_date: string;
+    on_or_before_target: boolean;
+    days_before_target: number;
+    rotations: Array<{
+      rotation_stage: number;
+      setting: string;
+      hte_code: string;
+      start_date: string;
+      end_date: string;
+      locked: boolean;
+    }>;
+  }>;
+  audit: DailyAuditReport;
+  hte_configs: HteSchedulerConfig[];
+  exclusion_dates: Array<{ date: string; label: string }>;
+}
+
+export interface RepairActionItem {
+  category: string;
+  code: string;
+  sheet: string;
+  cell_coordinate?: string | null;
+  description: string;
+  details?: Record<string, any>;
+}
+
+export interface RepairResult {
+  success: boolean;
+  repaired_workbook_path: string;
+  source_filename: string;
+  initial_blocking_count: number;
+  remaining_blocking_count: number;
+  initial_warning_count: number;
+  remaining_warning_count: number;
+  repairs_applied_count: number;
+  repairs: RepairActionItem[];
+  validation_summary: {
+    student_count: number;
+    assignment_count: number;
+    group_count: number;
+    blocking_count: number;
+    warning_count: number;
+    info_count: number;
+    plan_label: string;
+    coverage_start?: string;
+    coverage_end?: string;
+  };
+}
+
+export interface RepairPlanResponse {
+  success: boolean;
+  plan: DeploymentPlan;
+  repair_report: RepairResult;
+}
+

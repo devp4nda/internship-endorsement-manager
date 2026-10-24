@@ -163,7 +163,7 @@ def register_reference_docx_as_template(
                 next_version,
                 display_name,
                 setting,
-                hte_code if setting != "Educational" else "Educational Setting",
+                hte_code if setting != "Educational" else "Educational UMTC",
                 faculty_id,
                 target_folder,
                 source_filename or reference_docx_path.name,
@@ -219,7 +219,7 @@ def register_reference_docx_as_template(
                     recipient_name, recipient_title, department_or_office,
                     address_lines_json, thru_entries_json, salutation, greeting_line,
                     roster_columns, required_hours, duties_variant, template_id, updated_at
-                ) VALUES (?, 'Educational', 'Educational Setting', 'EDUCATIONAL SETTINGS', 'UM Tagum College',
+                ) VALUES (?, 'Educational', 'Educational UMTC', 'EDUCATIONAL SETTINGS', 'UM Tagum College',
                           'Assigned Educational Faculty Supervisor', 'Subject Teacher',
                           'Department of Arts and Sciences Education', '["UM Tagum College"]', '[]',
                           'Dear Professor:', '', 2, 60, ?, ?, ?)
@@ -227,7 +227,7 @@ def register_reference_docx_as_template(
                     template_id = excluded.template_id,
                     updated_at = excluded.updated_at
                 """,
-                ("rec_educational_setting", duties_preview, tpl_id, now),
+                ("rec_educational_umtc", duties_preview, tpl_id, now),
             )
         else:
             rec_id = f"rec_{slugify_id(hte_code)}"
@@ -412,7 +412,7 @@ def bootstrap_from_approved_reference_directory(
             tpl = register_reference_docx_as_template(
                 reference_docx_path=docx_files[0],
                 setting="Educational",
-                hte_code="Educational Setting",
+                hte_code="Educational UMTC",
                 faculty_id=fac_id,
                 faculty_full_name=fac_full,
                 folder_name=fac_folder.name,

@@ -1,10 +1,16 @@
 import {
+  CellDiagnosticsReport,
+  DailyAuditReport,
   DeploymentPlan,
   FacultyProfile,
+  GeneratedScheduleResponse,
   GenerationBatch,
+  HteSchedulerConfig,
   LetterUnit,
   OverviewResponse,
   RecipientProfile,
+  RepairPlanResponse,
+  SchedulerDefaultsResponse,
   TemplateRecord,
 } from "./types";
 
@@ -60,6 +66,116 @@ export const api = {
   deletePlan: (planId: string) =>
     fetch(`/api/plans/${encodeURIComponent(planId)}`, { method: "DELETE" }).then((r) =>
       handleJson<{ deleted: string }>(r)
+    ),
+
+  repairPlan: (planId: string) =>
+    fetch(`/api/plans/${encodeURIComponent(planId)}/repair`, { method: "POST" }).then((r) =>
+      handleJson<RepairPlanResponse>(r)
+    ),
+
+  repairUploadedWorkbook: (file: File, planLabel?: string) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (planLabel) fd.append("plan_label", planLabel);
+    return fetch("/api/plans/repair-upload", { method: "POST", body: fd }).then((r) =>
+      handleJson<RepairPlanResponse>(r)
+    );
+  },
+
+  getRepairedWorkbookDownloadUrl: (planId: string) =>
+    `/api/plans/${encodeURIComponent(planId)}/download-repaired-workbook`,
+
+  getPlanAuditTimeline: (planId: string) =>
+    fetch(`/api/plans/${encodeURIComponent(planId)}/audit-timeline`).then((r) =>
+      handleJson<DailyAuditReport>(r)
+    ),
+
+  acknowledgePlanException: (
+    planId: string,
+    payload: {
+      hte_code: string;
+      date?: string | null;
+      reason: string;
+      acknowledged_by?: string;
+      revoke?: boolean;
+    }
+  ) =>
+    fetch(`/api/plans/${encodeURIComponent(planId)}/acknowledge-exception`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) =>
+      handleJson<{
+        plan: DeploymentPlan;
+        daily_audit: DailyAuditReport;
+      }>(r)
+    ),
+
+  getPlanDiagnostics: (planId: string) =>
+    fetch(`/api/plans/${encodeURIComponent(planId)}/diagnostics`).then((r) =>
+      handleJson<CellDiagnosticsReport>(r)
+    ),
+
+  getSchedulerDefaults: () =>
+    fetch("/api/scheduler/defaults").then((r) => handleJson<SchedulerDefaultsResponse>(r)),
+
+  generateSchedule: (payload: {
+    students: string[];
+    semester_start_date: string;
+    target_completion_date: string;
+    hte_configs?: HteSchedulerConfig[];
+    exclusion_dates?: string[];
+    locked_placements?: Array<Record<string, any>>;
+    preferred_hte_overrides?: Record<string, Record<string, string>>;
+    plan_label?: string;
+  }) =>
+    fetch("/api/scheduler/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<GeneratedScheduleResponse>(r)),
+
+  adjustSchedule: (payload: {
+    schedule: GeneratedScheduleResponse;
+    setting: string;
+    old_hte_code: string;
+    old_start_date: string;
+    new_hte_code?: string;
+    new_start_date?: string;
+    rotation_stage?: number | null;
+    cascade_downstream?: boolean;
+  }) =>
+    fetch("/api/scheduler/adjust", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<GeneratedScheduleResponse>(r)),
+
+  exportScheduleWorkbook: (payload: {
+    schedule: GeneratedScheduleResponse;
+    import_as_plan?: boolean;
+    auto_activate?: boolean;
+  }) =>
+    fetch("/api/scheduler/export-workbook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) =>
+      handleJson<{
+        filename: string;
+        workbook_path: string;
+        download_url: string;
+        imported_plan: DeploymentPlan | null;
+      }>(r)
+    ),
+
+  saveSchedulerHteConfigs: (configs: HteSchedulerConfig[]) =>
+    fetch("/api/scheduler/hte-configs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hte_configs: configs }),
+    }).then((r) =>
+      handleJson<{ success: boolean; saved_count: number; saved_htes: string[] }>(r)
     ),
 
   getPlanLetterUnits: (planId: string) =>
@@ -131,8 +247,10 @@ export const api = {
       body: JSON.stringify({ status }),
     }).then((r) => handleJson<GenerationBatch>(r)),
 
-  listRecipients: () =>
-    fetch("/api/recipients").then((r) => handleJson<{ recipients: RecipientProfile[] }>(r)),
+  listRecipients: (includeInactive = false) =>
+    fetch(`/api/recipients${includeInactive ? "?include_inactive=true" : ""}`).then((r) =>
+      handleJson<{ recipients: RecipientProfile[] }>(r)
+    ),
 
   saveRecipient: (payload: Partial<RecipientProfile>) =>
     fetch("/api/recipients", {
@@ -140,6 +258,13 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<RecipientProfile>(r)),
+
+  deleteRecipient: (hteCode: string) =>
+    fetch(`/api/recipients/${encodeURIComponent(hteCode)}`, {
+      method: "DELETE",
+    }).then((r) =>
+      handleJson<{ success: boolean; action: string; message: string; hte_code: string }>(r)
+    ),
 
   listFaculty: () => fetch("/api/faculty").then((r) => handleJson<{ faculty: FacultyProfile[] }>(r)),
 
@@ -226,3 +351,4 @@ export const api = {
       body: JSON.stringify(payload),
     }).then((r) => handleJson<Record<string, any>>(r)),
 };
+

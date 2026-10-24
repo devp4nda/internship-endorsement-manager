@@ -114,6 +114,11 @@ CREATE TABLE IF NOT EXISTS recipients (
     required_hours INTEGER NOT NULL,
     duties_variant TEXT NOT NULL,
     template_id TEXT,
+    capacity INTEGER NOT NULL DEFAULT 5,
+    workweek_days INTEGER NOT NULL DEFAULT 5,
+    first_placement_capacity INTEGER,
+    first_placement_cutoff TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
 
@@ -238,9 +243,54 @@ def db_session(db_path: Optional[Path] = None) -> Generator[sqlite3.Connection, 
         conn.close()
 
 
+def _migrate_recipients_schema(conn: sqlite3.Connection) -> None:
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(recipients)").fetchall()}
+    if not columns:
+        return
+    if "capacity" not in columns:
+        conn.execute("ALTER TABLE recipients ADD COLUMN capacity INTEGER NOT NULL DEFAULT 5")
+    if "workweek_days" not in columns:
+        conn.execute("ALTER TABLE recipients ADD COLUMN workweek_days INTEGER NOT NULL DEFAULT 5")
+    if "first_placement_capacity" not in columns:
+        conn.execute("ALTER TABLE recipients ADD COLUMN first_placement_capacity INTEGER")
+    if "first_placement_cutoff" not in columns:
+        conn.execute("ALTER TABLE recipients ADD COLUMN first_placement_cutoff TEXT")
+    if "is_active" not in columns:
+        conn.execute("ALTER TABLE recipients ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+
+    # Rename Educational Setting to Educational UMTC across database tables
+    for tbl in ("recipients", "templates", "faculty_mappings", "plan_assignments", "deployment_groups"):
+        try:
+            conn.execute(f"UPDATE {tbl} SET hte_code = 'Educational UMTC' WHERE hte_code = 'Educational Setting'")
+        except Exception:
+            pass
+
+    # Backfill default capacities and workweeks for standard HTEs
+    from backend.audit_engine import DEFAULT_HTE_MAP
+    for hte_code, cfg in DEFAULT_HTE_MAP.items():
+        conn.execute(
+            """
+            UPDATE recipients
+            SET capacity = ?,
+                workweek_days = ?,
+                first_placement_capacity = COALESCE(first_placement_capacity, ?),
+                first_placement_cutoff = COALESCE(first_placement_cutoff, ?)
+            WHERE hte_code = ? AND capacity = 5 AND workweek_days = 5
+            """,
+            (
+                cfg.get("capacity", 5),
+                cfg.get("workweek_days", 5),
+                cfg.get("first_placement_capacity"),
+                cfg.get("first_placement_cutoff"),
+                hte_code,
+            ),
+        )
+
+
 def init_db(db_path: Optional[Path] = None) -> None:
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        _migrate_recipients_schema(conn)
 
 
 def get_setting(key: str, default: Any = None, db_path: Optional[Path] = None) -> Any:
