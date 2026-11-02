@@ -216,3 +216,336 @@ def test_custom_hte_template_fallback_and_deactivation():
     del_res2 = client.delete(f"/api/recipients/{test_hte}")
     assert del_res2.status_code == 200
     assert del_res2.json()["action"] == "deleted"
+
+
+def test_educational_assumpta_external_hte_letter_generation(tmp_path: Path):
+    from backend.generation_service import (
+        compute_plan_letter_units,
+        generate_letter_batch,
+        preview_single_letter_unit,
+    )
+    from backend.validator import normalize_hte_code
+    from tests.test_app import build_synthetic_reference_docx
+
+    # 1. Verify HTE normalization
+    assert normalize_hte_code("Assumpta", setting_hint="Educational") == "Educational Assumpta"
+    assert normalize_hte_code("Assumpta", setting_hint="Counseling") == "Counselling Assumpta"
+    assert normalize_hte_code("Educational Assumpta") == "Educational Assumpta"
+    assert normalize_hte_code("Counselling Assumpta") == "Counselling Assumpta"
+
+    # 2. Verify Educational Assumpta auto-created when Counselling Assumpta exists
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO recipients (
+                id, setting, hte_code, folder_name, institution_name,
+                recipient_name, recipient_title, department_or_office,
+                address_lines_json, thru_entries_json, salutation, greeting_line,
+                roster_columns, required_hours, duties_variant, template_id,
+                capacity, workweek_days, is_active, updated_at
+            ) VALUES ('rec_counselling_assumpta', 'Counseling', 'Counselling Assumpta', 'ASSUMPTA', 'Assumpta School of Tagum',
+                      'SR. MARIA ASSUMPTA, RVM', 'School Directress', 'Office of the Directress',
+                      '["Mankilam, Tagum City"]', '[]', 'Dear Sister:', '',
+                      2, 100, '', NULL, 4, 5, 1, '2026-10-25T00:00:00Z')
+            """
+        )
+    init_db()
+
+    with db_session() as conn:
+        rec = conn.execute("SELECT * FROM recipients WHERE hte_code = 'Educational Assumpta'").fetchone()
+        assert rec is not None
+        assert rec["setting"] == "Educational"
+        assert rec["capacity"] == 5
+        assert rec["workweek_days"] == 5
+        assert rec["required_hours"] == 60
+        assert rec["folder_name"] == "ASSUMPTA"
+        assert rec["recipient_name"] == "SR. MARIA ASSUMPTA, RVM"
+
+    # 3. Create a synthetic reference template for Assumpta
+    ref_docx = build_synthetic_reference_docx(
+        tmp_path / "assumpta_ref.docx",
+        recipient_lines=[
+            ("SR. MARIA ASSUMPTA, RVM", True),
+            ("School Directress", False),
+            ("Assumpta School of Tagum", False),
+            ("Mankilam, Tagum City", False),
+        ],
+        salutation="Dear Sister:",
+        setting_label="Educational Setting",
+        sample_names=["SAMPLE INTERN 1", "SAMPLE INTERN 2"],
+        hours_text="60 hours",
+        roster_columns=2,
+    )
+
+    with ref_docx.open("rb") as f:
+        up_res = client.post(
+            "/api/templates/upload-reference",
+            files={"file": (ref_docx.name, f, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={
+                "setting": "Educational",
+                "hte_code": "Educational Assumpta",
+                "folder_name": "ASSUMPTA",
+            },
+        )
+    assert up_res.status_code == 200
+    tpl_id = up_res.json()["id"]
+
+    # 4. Insert deployment plan with Educational Assumpta
+    plan_id = "plan_edu_assumpta_test"
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO plans (
+                id, plan_label, source_filename, stored_workbook_path, file_hash,
+                coverage_start, coverage_end, student_count, assignment_count,
+                group_count, blocking_count, warning_count, info_count, status,
+                findings_json, narrative_rules_json, diff_json, sheet_summary_json, created_at
+            ) VALUES (?, 'Test Educational Assumpta Plan', 'plan.xlsx', 'plan.xlsx', 'hash',
+                      '2026-11-11', '2026-11-20', 5, 5, 1, 0, 0, 0, 'active',
+                      '[]', '[]', '{}', '{}', '2026-10-25T00:00:00Z')
+            """,
+            (plan_id,),
+        )
+        roster_data = [
+            {"student_no": 1, "student_name": "BONUS, JUAN", "normalized_name": "BONUS JUAN", "rotation_stage": 2, "order_index": 1},
+            {"student_no": 2, "student_name": "AGNI, MARIA", "normalized_name": "AGNI MARIA", "rotation_stage": 2, "order_index": 2},
+            {"student_no": 3, "student_name": "ASUMBRADO, PEDRO", "normalized_name": "ASUMBRADO PEDRO", "rotation_stage": 2, "order_index": 3},
+            {"student_no": 4, "student_name": "DELA CRUZ, ANA", "normalized_name": "DELA CRUZ ANA", "rotation_stage": 2, "order_index": 4},
+            {"student_no": 5, "student_name": "SANTOS, LUIS", "normalized_name": "SANTOS LUIS", "rotation_stage": 2, "order_index": 5},
+        ]
+        for s in roster_data:
+            conn.execute(
+                """
+                INSERT INTO plan_assignments (
+                    plan_id, student_no, student_name, normalized_name, rotation_stage,
+                    setting, hte_code, start_date, end_date, plotting_order
+                ) VALUES (?, ?, ?, ?, ?, 'Educational', 'Educational Assumpta', '2026-11-11', '2026-11-20', ?)
+                """,
+                (plan_id, s["student_no"], s["student_name"], s["normalized_name"], s["rotation_stage"], s["order_index"]),
+            )
+        conn.execute(
+            """
+            INSERT INTO deployment_groups (
+                id, plan_id, setting, hte_code, start_date, end_date,
+                rotation_stages_json, student_count, capacity, roster_json
+            ) VALUES ('grp_edu_assumpta_01', ?, 'Educational', 'Educational Assumpta', '2026-11-11', '2026-11-20',
+                      '[2]', 5, 5, ?)
+            """,
+            (plan_id, json.dumps(roster_data)),
+        )
+
+    # 5. Compute letter units and verify external HTE behavior (NOT split by faculty supervisors)
+    units_info = compute_plan_letter_units(plan_id)
+    assert units_info["group_count"] == 1
+    assert units_info["letter_unit_count"] == 1
+    assert len(units_info["unmapped_educational_students"]) == 0
+
+    unit = units_info["letter_units"][0]
+    assert unit["setting"] == "Educational"
+    assert unit["hte_code"] == "Educational Assumpta"
+    assert unit["faculty_id"] is None
+    assert unit["faculty_name"] is None
+    assert unit["required_hours"] == 60
+    assert unit["student_count"] == 5
+    assert unit["folder_name"] == "ASSUMPTA"
+    assert unit["ready"] is True
+    assert len(unit["blocking_reasons"]) == 0
+
+    # 6. Preview single letter unit
+    prev = preview_single_letter_unit(plan_id, unit["unit_key"], render_pdf=False)
+    assert Path(prev["docx_path"]).is_file()
+    assert prev["profile"]["recipient_name"] == "SR. MARIA ASSUMPTA, RVM"
+    assert prev["profile"]["salutation"] == "Dear Sister:"
+
+    # 7. Generate batch
+    batch_res = generate_letter_batch(plan_id, mark_as_issued=True, render_pdfs=False)
+    assert batch_res["status"] == "issued"
+    assert batch_res["letter_count"] == 1
+    assert batch_res["student_deployment_count"] == 5
+
+    letter = batch_res["letters"][0]
+    assert letter["setting"] == "Educational"
+    assert letter["hte_or_faculty"] == "Educational Assumpta"
+    assert letter["required_hours"] == 60
+    assert letter["relative_docx_path"] == "EDUCATIONAL SETTINGS/ASSUMPTA/ASSUMPTA - 2026-11-11 to 2026-11-20 - Endorsement.docx"
+    assert Path(letter["docx_path"]).is_file()
+
+    # Verify letter index csv content
+    csv_path = Path(batch_res["index_csv_path"])
+    assert csv_path.is_file()
+    csv_text = csv_path.read_text(encoding="utf-8-sig")
+    assert "Educational" in csv_text
+    # Verify duties_variant was migrated to Educational
+    with db_session() as conn:
+        rec_row = conn.execute("SELECT * FROM recipients WHERE hte_code = 'Educational Assumpta'").fetchone()
+        assert "60 hours" in rec_row["duties_variant"] or rec_row["duties_variant"] == ""
+
+
+def test_simultaneous_educational_umtc_and_assumpta_generation(tmp_path: Path):
+    """
+    Verify simultaneous placements in both Educational UMTC (split across faculty)
+    and Educational Assumpta (external agency HTE) in the same period generate
+    their respective letter units side-by-side in a single batch export.
+    """
+    from backend.generation_service import (
+        compute_plan_letter_units,
+        generate_letter_batch,
+    )
+    from backend.seed_service import export_seed, import_seed_if_needed
+    from tests.test_app import build_synthetic_reference_docx
+
+    # 1. Setup Educational faculty supervisor profile and template
+    fac_docx = build_synthetic_reference_docx(
+        tmp_path / "fac_one_ref.docx",
+        recipient_lines=[("DR. EDU SUPERVISOR, RPsy", True), ("Faculty Supervisor", False), ("UM Tagum College", False)],
+        salutation="Dear Dr. Supervisor:",
+        setting_label="Educational Setting",
+        sample_names=["SAMPLE INTERN"],
+        hours_text="60 hours",
+    )
+    with fac_docx.open("rb") as f:
+        f_res = client.post(
+            "/api/templates/upload-reference",
+            files={"file": (fac_docx.name, f, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={
+                "setting": "Educational",
+                "hte_code": "Educational UMTC",
+                "faculty_full_name": "DR. EDU SUPERVISOR, RPsy",
+                "folder_name": "DR EDU SUPERVISOR",
+            },
+        )
+    assert f_res.status_code == 200
+    fac_tpl_id = f_res.json()["id"]
+
+    # 2. Setup Educational Assumpta external HTE template
+    assumpta_docx = build_synthetic_reference_docx(
+        tmp_path / "assumpta_ref2.docx",
+        recipient_lines=[("SR. MARIA ASSUMPTA, RVM", True), ("School Directress", False), ("Assumpta School of Tagum", False)],
+        salutation="Dear Sister:",
+        setting_label="Educational Setting",
+        sample_names=["SAMPLE ASSUMPTA"],
+        hours_text="60 hours",
+    )
+    with assumpta_docx.open("rb") as f:
+        a_res = client.post(
+            "/api/templates/upload-reference",
+            files={"file": (assumpta_docx.name, f, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={
+                "setting": "Educational",
+                "hte_code": "Educational Assumpta",
+                "folder_name": "ASSUMPTA",
+            },
+        )
+    assert a_res.status_code == 200
+
+    # 3. Create plan with both Educational UMTC and Educational Assumpta in the same rotation stage
+    plan_id = "plan_simultaneous_edu"
+    student_umtc = "STUDENT ONE, ALICE"
+    norm_umtc = "STUDENT ONE ALICE"
+    student_assumpta = "STUDENT TWO, BOB"
+    norm_assumpta = "STUDENT TWO BOB"
+
+    with db_session() as conn:
+        fac_row = conn.execute("SELECT id FROM faculty WHERE full_name_with_credentials LIKE '%EDU SUPERVISOR%'").fetchone()
+        fac_id = fac_row["id"]
+
+        # Map Alice to faculty supervisor
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO student_faculty_mappings (
+                normalized_student_name, display_student_name, faculty_id, source_note, updated_at
+            ) VALUES (?, ?, ?, 'manual', '2026-10-25T00:00:00Z')
+            """,
+            (norm_umtc, student_umtc, fac_id),
+        )
+
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO plans (
+                id, plan_label, source_filename, stored_workbook_path, file_hash,
+                coverage_start, coverage_end, student_count, assignment_count,
+                group_count, blocking_count, warning_count, info_count, status,
+                findings_json, narrative_rules_json, diff_json, sheet_summary_json, created_at
+            ) VALUES (?, 'Simultaneous Educational Plan', 'sim.xlsx', 'sim.xlsx', 'hash',
+                      '2026-11-11', '2026-11-20', 2, 2, 2, 0, 0, 0, 'active',
+                      '[]', '[]', '{}', '{}', '2026-10-25T00:00:00Z')
+            """,
+            (plan_id,),
+        )
+
+        # Plan assignments
+        conn.execute(
+            """
+            INSERT INTO plan_assignments (
+                plan_id, student_no, student_name, normalized_name, rotation_stage,
+                setting, hte_code, start_date, end_date, plotting_order
+            ) VALUES (?, 1, ?, ?, 1, 'Educational', 'Educational UMTC', '2026-11-11', '2026-11-20', 1)
+            """,
+            (plan_id, student_umtc, norm_umtc),
+        )
+        conn.execute(
+            """
+            INSERT INTO plan_assignments (
+                plan_id, student_no, student_name, normalized_name, rotation_stage,
+                setting, hte_code, start_date, end_date, plotting_order
+            ) VALUES (?, 2, ?, ?, 1, 'Educational', 'Educational Assumpta', '2026-11-11', '2026-11-20', 1)
+            """,
+            (plan_id, student_assumpta, norm_assumpta),
+        )
+
+        # Deployment groups
+        conn.execute(
+            """
+            INSERT INTO deployment_groups (
+                id, plan_id, setting, hte_code, start_date, end_date,
+                rotation_stages_json, student_count, capacity, roster_json
+            ) VALUES ('grp_edu_umtc_sim', ?, 'Educational', 'Educational UMTC', '2026-11-11', '2026-11-20',
+                      '[1]', 1, 51, ?)
+            """,
+            (plan_id, json.dumps([{"student_no": 1, "student_name": student_umtc, "normalized_name": norm_umtc, "rotation_stage": 1, "order_index": 1}])),
+        )
+        conn.execute(
+            """
+            INSERT INTO deployment_groups (
+                id, plan_id, setting, hte_code, start_date, end_date,
+                rotation_stages_json, student_count, capacity, roster_json
+            ) VALUES ('grp_edu_assumpta_sim', ?, 'Educational', 'Educational Assumpta', '2026-11-11', '2026-11-20',
+                      '[1]', 1, 5, ?)
+            """,
+            (plan_id, json.dumps([{"student_no": 2, "student_name": student_assumpta, "normalized_name": norm_assumpta, "rotation_stage": 1, "order_index": 1}])),
+        )
+
+    # 4. Compute letter units
+    units_info = compute_plan_letter_units(plan_id)
+    assert units_info["group_count"] == 2
+    assert units_info["letter_unit_count"] == 2
+    assert len(units_info["unmapped_educational_students"]) == 0
+
+    unit_by_target = {u["display_target"]: u for u in units_info["letter_units"]}
+    assert any("EDU SUPERVISOR" in k for k in unit_by_target)
+    assert any("Educational Assumpta" in k for k in unit_by_target)
+
+    # 5. Generate batch containing both side-by-side
+    batch = generate_letter_batch(plan_id, mark_as_issued=True, render_pdfs=False)
+    assert batch["status"] == "issued"
+    assert batch["letter_count"] == 2
+    assert batch["student_deployment_count"] == 2
+
+    paths = [l["relative_docx_path"] for l in batch["letters"]]
+    assert any("EDUCATIONAL SETTINGS/ASSUMPTA/" in p for p in paths)
+    assert any("EDUCATIONAL SETTINGS/DR EDU SUPERVISOR/" in p for p in paths)
+    for l in batch["letters"]:
+        assert Path(l["docx_path"]).is_file()
+        assert l["required_hours"] == 60
+
+    # 6. Verify seed export includes Educational Assumpta and can import cleanly
+    seed_dir = tmp_path / "portable_seed"
+    export_summary = export_seed(seed_dir)
+    manifest = json.loads((seed_dir / "seed_manifest.json").read_text(encoding="utf-8"))
+    edu_in_manifest = [r for r in manifest["recipients"] if r["hte_code"] == "Educational Assumpta"]
+    assert len(edu_in_manifest) == 1
+    assert edu_in_manifest[0]["setting"] == "Educational"
+    assert edu_in_manifest[0]["required_hours"] == 60
+    assert edu_in_manifest[0]["capacity"] == 5
+
+

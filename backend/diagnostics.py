@@ -307,7 +307,7 @@ def diagnose_workbook_cells(
             raw_e = ws_sr_v.cell(r, base_c + 3).value
 
             setting = normalize_setting(raw_set)
-            hte_code = normalize_hte_code(raw_hte)
+            hte_code = normalize_hte_code(raw_hte, setting_hint=setting)
             s_dt = parse_excel_date(raw_s)
             e_dt = parse_excel_date(raw_e)
 
@@ -812,7 +812,7 @@ def diagnose_workbook_cells(
                     continue
 
                 setting = normalize_setting(raw_set)
-                hte_code = normalize_hte_code(raw_hte)
+                hte_code = normalize_hte_code(raw_hte, setting_hint=setting)
                 s_dt = parse_excel_date(raw_s)
                 e_dt = parse_excel_date(raw_e)
                 stage = parse_stage_int(raw_stage) or 1
@@ -1426,7 +1426,7 @@ def diagnose_plan(
         by_student.setdefault(s_norm, []).append(a)
         stg = int(a.get("rotation_stage") or 1)
         st = normalize_setting(a.get("setting", ""))
-        hte = normalize_hte_code(a.get("hte_code", ""))
+        hte = normalize_hte_code(a.get("hte_code", ""), setting_hint=st)
         s_iso = str(a.get("start_date", ""))
         e_iso = str(a.get("end_date", ""))
         if stg in stage_setting_matrix and st in stage_setting_matrix[stg]:

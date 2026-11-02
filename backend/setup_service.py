@@ -67,7 +67,12 @@ def register_reference_docx_as_template(
     req_hours = REQUIRED_HOURS.get(setting, 120)
     pre_meta = extract_metadata_from_reference_docx(reference_docx_path)
 
-    if setting == "Educational":
+    is_faculty = (
+        setting == "Educational"
+        and bool(faculty_id or faculty_full_name or not hte_code or hte_code in ("Educational UMTC", "Educational Setting"))
+    )
+
+    if is_faculty:
         resolved_fac_name = (faculty_full_name or pre_meta["recipient_name"] or folder_name or "Educational Supervisor").strip()
         if not faculty_id:
             faculty_id = f"fac_{slugify_id(resolved_fac_name.split(',')[0])}"
@@ -76,8 +81,9 @@ def register_reference_docx_as_template(
         display_name = f"Educational — {resolved_fac_name}"
     else:
         if not hte_code:
-            raise ValueError("hte_code is required for non-Educational templates.")
+            raise ValueError("hte_code is required for external HTE templates.")
         resolved_fac_name = None
+        faculty_id = None
         template_key = f"{setting}:{hte_code}"
         target_folder = folder_name or hte_code
         display_name = f"{setting} — {hte_code} ({target_folder})"
@@ -163,8 +169,8 @@ def register_reference_docx_as_template(
                 next_version,
                 display_name,
                 setting,
-                hte_code if setting != "Educational" else "Educational UMTC",
-                faculty_id,
+                hte_code if not is_faculty else "Educational UMTC",
+                faculty_id if is_faculty else None,
                 target_folder,
                 source_filename or reference_docx_path.name,
                 str(stored_tpl_path),
@@ -177,7 +183,7 @@ def register_reference_docx_as_template(
             ),
         )
 
-        if setting == "Educational":
+        if is_faculty:
             fac_full = resolved_fac_name
             conn.execute(
                 """
@@ -396,6 +402,16 @@ def bootstrap_from_approved_reference_directory(
         )
         registered_templates.append(tpl)
 
+    # Link Educational Assumpta recipient to Counselling Assumpta template
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE recipients
+            SET template_id = (SELECT template_id FROM recipients WHERE hte_code = 'Counselling Assumpta' AND template_id IS NOT NULL)
+            WHERE hte_code = 'Educational Assumpta' AND template_id IS NULL
+            """
+        )
+
     # 2. Dynamically discover and register Educational faculty templates from EDUCATIONAL SETTINGS/*
     educ_root = resolved_root / "EDUCATIONAL SETTINGS"
     combined_map: Dict[str, Any] = {}
@@ -406,6 +422,19 @@ def bootstrap_from_approved_reference_directory(
             if not docx_files:
                 continue
             first_meta = extract_metadata_from_reference_docx(docx_files[0])
+
+            if "ASSUMPTA" in fac_folder.name.upper():
+                tpl = register_reference_docx_as_template(
+                    reference_docx_path=docx_files[0],
+                    setting="Educational",
+                    hte_code="Educational Assumpta",
+                    folder_name="ASSUMPTA",
+                    source_filename=docx_files[0].name,
+                    db_path=db_path,
+                )
+                registered_templates.append(tpl)
+                continue
+
             fac_full = first_meta["recipient_name"] or fac_folder.name
             fac_id = f"fac_{slugify_id(fac_folder.name)}"
 

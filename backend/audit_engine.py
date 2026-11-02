@@ -258,7 +258,7 @@ def audit_plan_daily_timeline(
 
     for idx, a in enumerate(assignments):
         setting = normalize_setting(a.get("setting", ""))
-        hte_code = normalize_hte_code(a.get("hte_code", ""))
+        hte_code = normalize_hte_code(a.get("hte_code", ""), setting_hint=setting)
         s_dt = a.get("start_dt") or parse_excel_date(a.get("start_date"))
         e_dt = a.get("end_dt") or parse_excel_date(a.get("end_date"))
         if not setting or not hte_code or not s_dt or not e_dt:

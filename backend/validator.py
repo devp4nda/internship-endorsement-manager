@@ -92,12 +92,18 @@ def normalize_setting(raw: Any) -> str:
     return str(raw).strip()
 
 
-def normalize_hte_code(raw: Any) -> str:
+def normalize_hte_code(raw: Any, setting_hint: Optional[str] = None) -> str:
     if not raw:
         return ""
     # Take first line if multiline header like 'IO Mission\nCap 10'
     first_line = str(raw).strip().splitlines()[0].strip()
     s_up = re.sub(r"\s+", " ", first_line).upper()
+    if "ASSUMPTA" in s_up:
+        hint_clean = normalize_setting(setting_hint) if setting_hint else ""
+        if hint_clean == "Educational" or "EDUC" in s_up:
+            return "Educational Assumpta"
+        if hint_clean == "Counseling" or "COUNS" in s_up:
+            return "Counselling Assumpta"
     if s_up in CANONICAL_HTE_MAP:
         return CANONICAL_HTE_MAP[s_up]
     return re.sub(r"\s+", " ", first_line)
@@ -423,7 +429,7 @@ def validate_deployment_workbook(
                 continue
 
             setting = normalize_setting(raw_setting)
-            hte_code = normalize_hte_code(raw_hte)
+            hte_code = normalize_hte_code(raw_hte, setting_hint=setting)
             start_dt = parse_excel_date(raw_start)
             end_dt = parse_excel_date(raw_end)
 
@@ -824,7 +830,7 @@ def validate_deployment_workbook(
                 continue
 
             setting = normalize_setting(raw_setting)
-            hte_code = normalize_hte_code(raw_hte)
+            hte_code = normalize_hte_code(raw_hte, setting_hint=setting)
             s_dt = parse_excel_date(raw_start)
             e_dt = parse_excel_date(raw_end)
             if not setting or not hte_code or not s_dt or not e_dt:

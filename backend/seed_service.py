@@ -30,7 +30,13 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from backend.config import APP_VERSION, get_data_dir, get_db_path
-from backend.database import db_session, init_db, set_setting, utc_now_iso
+from backend.database import (
+    _migrate_recipients_schema,
+    db_session,
+    init_db,
+    set_setting,
+    utc_now_iso,
+)
 
 SEED_FORMAT_VERSION = 1
 MANIFEST_NAME = "seed_manifest.json"
@@ -118,6 +124,7 @@ def export_seed(target_dir: Path, db_path: Optional[Path] = None) -> Dict[str, A
     (target_dir / "templates" / "verified_samples").mkdir(parents=True)
 
     src_db = db_path or get_db_path()
+    init_db(src_db)
     conn = sqlite3.connect(str(src_db))
     conn.row_factory = sqlite3.Row
     try:
@@ -244,6 +251,7 @@ def import_seed_if_needed(seed_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
         n_tpl = _insert_rows(conn, "templates", templates)
         n_fac = _insert_rows(conn, "faculty", manifest.get("faculty", []))
         n_rec = _insert_rows(conn, "recipients", manifest.get("recipients", []))
+        _migrate_recipients_schema(conn)
 
     result = {
         "imported_at": utc_now_iso(),

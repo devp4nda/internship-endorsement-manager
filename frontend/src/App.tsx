@@ -3529,10 +3529,10 @@ export function App() {
                           >
                             <option value="">Default ({editingRecipient.setting} Baseline Template)</option>
                             {templates
-                              .filter((t) => t.setting === editingRecipient.setting)
+                              .filter((t) => !t.faculty_id || t.setting === editingRecipient.setting)
                               .map((t) => (
                                 <option key={t.id} value={t.id}>
-                                  {t.name} (v{t.version})
+                                  {t.name} ({t.setting}, v{t.version})
                                 </option>
                               ))}
                           </select>

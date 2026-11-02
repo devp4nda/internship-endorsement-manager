@@ -275,7 +275,7 @@ def repair_deployment_workbook(
             raw_end = c_e.value
 
             setting = normalize_setting(raw_setting)
-            hte_code = normalize_hte_code(raw_hte)
+            hte_code = normalize_hte_code(raw_hte, setting_hint=setting)
             start_dt = parse_excel_date(raw_start)
             end_dt = parse_excel_date(raw_end)
 
@@ -785,7 +785,7 @@ def repair_deployment_workbook(
 
         stg = parse_stage_int(raw_stg) or 1
         setting = normalize_setting(raw_set)
-        hte_code = normalize_hte_code(raw_hte)
+        hte_code = normalize_hte_code(raw_hte, setting_hint=setting)
         s_dt = parse_excel_date(raw_s)
         e_dt = parse_excel_date(raw_e)
 

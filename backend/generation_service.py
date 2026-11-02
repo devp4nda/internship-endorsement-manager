@@ -85,7 +85,7 @@ def compute_plan_letter_units(
         stages = g["rotation_stages"] or []
         req_hours = REQUIRED_HOURS.get(setting, 120)
 
-        if setting == "Educational":
+        if setting == "Educational" and hte_code in ("Educational UMTC", "Educational Setting"):
             # Split roster by mapped faculty member while preserving validated roster order
             by_fac: Dict[str, List[Dict[str, Any]]] = {}
             unmapped_in_group: List[Dict[str, Any]] = []
@@ -217,15 +217,33 @@ def compute_plan_letter_units(
         else:
             unit_key = f"{setting}:{hte_code}:{start_date}:{end_date}:"
             rec = recipients_by_hte.get(hte_code)
+            if not rec and hte_code == "Educational Assumpta":
+                rec = recipients_by_hte.get("Counselling Assumpta")
+
             tpl = (
                 (templates_by_id.get(rec.get("template_id")) if rec else None)
                 or templates_by_key.get(f"{setting}:{hte_code}")
             )
+            if not tpl and hte_code == "Educational Assumpta":
+                tpl = templates_by_key.get("Counseling:Counselling Assumpta")
+
             if not tpl:
-                # Setting-level fallback template so newly added HTEs generate letters immediately
+                # Setting-level fallback template (non-faculty) so newly added HTEs generate letters immediately
                 for t in templates_by_key.values():
                     if (
                         t.get("setting") == setting
+                        and not t.get("faculty_id")
+                        and t.get("is_active", 1)
+                        and Path(t.get("stored_template_path", "")).is_file()
+                    ):
+                        tpl = t
+                        break
+
+            if not tpl:
+                # Agency-level fallback across settings (avoiding faculty supervisor templates)
+                for t in templates_by_key.values():
+                    if (
+                        not t.get("faculty_id")
                         and t.get("is_active", 1)
                         and Path(t.get("stored_template_path", "")).is_file()
                     ):
@@ -246,6 +264,7 @@ def compute_plan_letter_units(
             is_issued = unit_key in issued_units
             last_gen = latest_status_by_unit.get(unit_key)
             thru_list = (rec.get("thru_entries") if rec else None) or []
+            folder_val = rec["folder_name"] if rec else ("ASSUMPTA" if "Assumpta" in hte_code else hte_code)
 
             unit_obj = {
                 "unit_key": unit_key,
@@ -254,8 +273,8 @@ def compute_plan_letter_units(
                 "hte_code": hte_code,
                 "faculty_id": None,
                 "faculty_name": None,
-                "folder_name": rec["folder_name"] if rec else hte_code,
-                "display_target": f"{hte_code} ({rec['folder_name']})" if rec else hte_code,
+                "folder_name": folder_val,
+                "display_target": f"{hte_code} ({folder_val})" if folder_val != hte_code else hte_code,
                 "recipient_name": rec["recipient_name"] if rec else "",
                 "recipient_title": rec["recipient_title"] if rec else "",
                 "institution_name": rec["institution_name"] if rec else "",
@@ -305,7 +324,7 @@ def compute_plan_letter_units(
 
 
 def _resolve_profile_for_unit(unit: Dict[str, Any], conn: Any) -> Dict[str, Any]:
-    if unit["setting"] == "Educational":
+    if unit.get("faculty_id"):
         fac_row = conn.execute("SELECT * FROM faculty WHERE id = ?", (unit["faculty_id"],)).fetchone()
         if not fac_row:
             raise ValueError(f"Faculty profile '{unit['faculty_id']}' not found.")
@@ -322,19 +341,33 @@ def _resolve_profile_for_unit(unit: Dict[str, Any], conn: Any) -> Dict[str, Any]
         }
     else:
         rec_row = conn.execute("SELECT * FROM recipients WHERE hte_code = ?", (unit["hte_code"],)).fetchone()
-        if not rec_row:
+        if not rec_row and unit["hte_code"] == "Educational Assumpta":
+            rec_row = conn.execute("SELECT * FROM recipients WHERE hte_code = 'Counselling Assumpta'").fetchone()
+        if rec_row:
+            rec = row_to_dict(rec_row)
+            return {
+                "recipient_name": rec["recipient_name"],
+                "recipient_title": rec["recipient_title"],
+                "department_or_office": rec["department_or_office"],
+                "institution_line": rec["institution_name"],
+                "address_lines": rec.get("address_lines") or [],
+                "thru_entries": rec.get("thru_entries") or [],
+                "salutation": rec["salutation"],
+                "greeting_line": rec.get("greeting_line") or "",
+            }
+        elif unit["hte_code"] == "Educational Assumpta":
+            return {
+                "recipient_name": "Directress / Principal",
+                "recipient_title": "Principal",
+                "department_or_office": "Office of the Principal",
+                "institution_line": "Assumpta School of Tagum",
+                "address_lines": ["Tagum City"],
+                "thru_entries": [],
+                "salutation": "Dear Sister:",
+                "greeting_line": "",
+            }
+        else:
             raise ValueError(f"Recipient profile for '{unit['hte_code']}' not found.")
-        rec = row_to_dict(rec_row)
-        return {
-            "recipient_name": rec["recipient_name"],
-            "recipient_title": rec["recipient_title"],
-            "department_or_office": rec["department_or_office"],
-            "institution_line": rec["institution_name"],
-            "address_lines": rec.get("address_lines") or [],
-            "thru_entries": rec.get("thru_entries") or [],
-            "salutation": rec["salutation"],
-            "greeting_line": rec.get("greeting_line") or "",
-        }
 
 
 def preview_single_letter_unit(

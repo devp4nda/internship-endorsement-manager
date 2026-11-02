@@ -286,6 +286,67 @@ def _migrate_recipients_schema(conn: sqlite3.Connection) -> None:
             ),
         )
 
+    # If Counselling Assumpta is present in recipients, ensure Educational Assumpta is also present
+    assumpta_counseling = conn.execute(
+        "SELECT * FROM recipients WHERE hte_code = 'Counselling Assumpta'"
+    ).fetchone()
+
+    if assumpta_counseling:
+        edu_assumpta = conn.execute(
+            "SELECT * FROM recipients WHERE hte_code = 'Educational Assumpta'"
+        ).fetchone()
+        now_str = utc_now_iso()
+        if not edu_assumpta:
+            ac = dict(assumpta_counseling)
+            counseling_duties = ac.get("duties_variant") or ""
+            edu_duties = (
+                counseling_duties.replace("100 hours", "60 hours")
+                .replace("100", "60")
+                .replace("Counseling Setting", "Educational Setting")
+                .replace("Counselling Setting", "Educational Setting")
+            )
+            conn.execute(
+                """
+                INSERT INTO recipients (
+                    id, setting, hte_code, folder_name, institution_name,
+                    recipient_name, recipient_title, department_or_office,
+                    address_lines_json, thru_entries_json, salutation, greeting_line,
+                    roster_columns, required_hours, duties_variant, template_id,
+                    capacity, workweek_days, first_placement_capacity, first_placement_cutoff,
+                    is_active, updated_at
+                ) VALUES (?, 'Educational', 'Educational Assumpta', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 60, ?, ?, 5, 5, NULL, NULL, 1, ?)
+                """,
+                (
+                    "rec_educational_assumpta",
+                    ac.get("folder_name") or "ASSUMPTA",
+                    ac.get("institution_name") or "Assumpta School of Tagum",
+                    ac.get("recipient_name") or "Directress / Principal",
+                    ac.get("recipient_title") or "Principal",
+                    ac.get("department_or_office") or "",
+                    ac.get("address_lines_json") or "[]",
+                    ac.get("thru_entries_json") or "[]",
+                    ac.get("salutation") or "Dear Sister:",
+                    ac.get("greeting_line") or "",
+                    ac.get("roster_columns") or 2,
+                    edu_duties,
+                    ac.get("template_id"),
+                    now_str,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE recipients
+                SET template_id = COALESCE(template_id, (SELECT template_id FROM recipients WHERE hte_code = 'Counselling Assumpta' AND template_id IS NOT NULL)),
+                    duties_variant = CASE
+                        WHEN duties_variant LIKE '%Counseling Setting%' OR duties_variant LIKE '%100 hours%' THEN
+                            REPLACE(REPLACE(REPLACE(duties_variant, '100 hours', '60 hours'), 'Counseling Setting', 'Educational Setting'), 'Counselling Setting', 'Educational Setting')
+                        ELSE duties_variant
+                    END
+                WHERE hte_code = 'Educational Assumpta'
+                """
+            )
+
 
 def init_db(db_path: Optional[Path] = None) -> None:
     with db_session(db_path) as conn:
