@@ -38,6 +38,8 @@ HTE_VARIANT_DEFINITIONS: List[Dict[str, Any]] = [
     {"setting": "IO", "hte_code": "IO Tagum Coop", "folder_name": "TAGUM COOP", "required_hours": 120},
     {"setting": "IO", "hte_code": "IO Global", "folder_name": "TAGUM GLOBAL", "required_hours": 120},
     {"setting": "IO", "hte_code": "IO UMTC", "folder_name": "UMTC HR", "required_hours": 120},
+    {"setting": "IO", "hte_code": "IO Tagum ERRAO", "folder_name": "TAGUM ERRAO", "required_hours": 120},
+    {"setting": "IO", "hte_code": "IO Aquino", "folder_name": "AQUINO", "required_hours": 120},
 ]
 
 

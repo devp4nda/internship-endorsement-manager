@@ -202,7 +202,7 @@ def _insert_rows(conn: sqlite3.Connection, table: str, rows: List[Dict[str, Any]
     return count
 
 
-def import_seed_if_needed(seed_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
+def import_seed_if_needed(seed_dir: Optional[Path], db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """
     Load the bundled seed into the local data folder, but only when this
     computer has no templates/recipients/faculty yet (i.e. first launch).
@@ -214,12 +214,9 @@ def import_seed_if_needed(seed_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
     if not manifest_path.is_file():
         return None
 
-    init_db()
-    with db_session() as conn:
-        existing = sum(
-            conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-            for t in ("templates", "recipients", "faculty")
-        )
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        existing = conn.execute("SELECT COUNT(*) FROM templates").fetchone()[0]
     if existing:
         return None
 
@@ -247,7 +244,7 @@ def import_seed_if_needed(seed_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
         tpl["sample_verified_pdf_path"] = None
         templates.append(tpl)
 
-    with db_session() as conn:
+    with db_session(db_path) as conn:
         n_tpl = _insert_rows(conn, "templates", templates)
         n_fac = _insert_rows(conn, "faculty", manifest.get("faculty", []))
         n_rec = _insert_rows(conn, "recipients", manifest.get("recipients", []))
@@ -260,7 +257,7 @@ def import_seed_if_needed(seed_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
         "faculty": n_fac,
         "recipients": n_rec,
     }
-    set_setting("seed_import", result)
+    set_setting("seed_import", result, db_path=db_path)
     return result
 
 

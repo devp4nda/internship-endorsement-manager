@@ -347,6 +347,81 @@ def _migrate_recipients_schema(conn: sqlite3.Connection) -> None:
                 """
             )
 
+    # Ensure IO Tagum ERRAO and IO Aquino are present in recipients if standard seed is populated
+    io_umtc_rec = conn.execute(
+        "SELECT * FROM recipients WHERE hte_code = 'IO UMTC'"
+    ).fetchone()
+    if io_umtc_rec:
+        now_str = utc_now_iso()
+        io_duties = (
+            dict(io_umtc_rec).get("duties_variant")
+            or (
+                "The abovementioned interns have successfully complied with the pre-internship requirements; "
+                "thus, they can work under your supervision with close monitoring. Each intern is required to "
+                "render 120 hours of the Industrial Setting services tasks such as recruitment, employee relations, "
+                "performance management, and administrative duties, to ensure a positive and productive workplace "
+                "environment. Specifically, the intern should be thoroughly trained, guided, and supervised. "
+                "Each intern will be evaluated by your personnel for the entire duration of his/her internship. "
+                "You may use your own monitoring and evaluation mechanism, or you may use our form for this purpose. "
+                "Please inform us if there is a necessity for any changes or recommendations you may affect relevant to this matter."
+            )
+        )
+        io_tpl = dict(io_umtc_rec).get("template_id")
+
+        tagum_errao = conn.execute(
+            "SELECT * FROM recipients WHERE hte_code = 'IO Tagum ERRAO'"
+        ).fetchone()
+        if not tagum_errao:
+            conn.execute(
+                """
+                INSERT INTO recipients (
+                    id, setting, hte_code, folder_name, institution_name,
+                    recipient_name, recipient_title, department_or_office,
+                    address_lines_json, thru_entries_json, salutation, greeting_line,
+                    roster_columns, required_hours, duties_variant, template_id,
+                    capacity, workweek_days, first_placement_capacity, first_placement_cutoff,
+                    is_active, updated_at
+                ) VALUES (?, 'IO', 'IO Tagum ERRAO', 'TAGUM ERRAO', 'UM Tagum College',
+                          'ROSELYN ANNE QUIJANO, DBA', 'Head - ERRAO', 'ERRAO',
+                          '["Mabini Street, Tagum City"]', '[]', 'Dear Dr. Quijano:', 'Dear Dr. Quijano:',
+                          2, 120, ?, ?, 2, 5, NULL, NULL, 1, ?)
+                """,
+                ("rec_io_tagum_errao", io_duties, io_tpl, now_str),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE recipients
+                SET recipient_name = 'ROSELYN ANNE QUIJANO, DBA',
+                    recipient_title = 'Head - ERRAO',
+                    institution_name = 'UM Tagum College',
+                    salutation = 'Dear Dr. Quijano:',
+                    greeting_line = 'Dear Dr. Quijano:'
+                WHERE hte_code = 'IO Tagum ERRAO'
+                """
+            )
+
+        io_aquino = conn.execute(
+            "SELECT * FROM recipients WHERE hte_code = 'IO Aquino'"
+        ).fetchone()
+        if not io_aquino:
+            conn.execute(
+                """
+                INSERT INTO recipients (
+                    id, setting, hte_code, folder_name, institution_name,
+                    recipient_name, recipient_title, department_or_office,
+                    address_lines_json, thru_entries_json, salutation, greeting_line,
+                    roster_columns, required_hours, duties_variant, template_id,
+                    capacity, workweek_days, first_placement_capacity, first_placement_cutoff,
+                    is_active, updated_at
+                ) VALUES (?, 'IO', 'IO Aquino', 'AQUINO', 'Aquino',
+                          '', '', '',
+                          '[]', '[]', 'Dear Sir / Ma''am:', 'Dear Sir / Ma''am:',
+                          2, 120, ?, ?, 1, 5, NULL, NULL, 1, ?)
+                """,
+                ("rec_io_aquino", io_duties, io_tpl, now_str),
+            )
+
 
 def init_db(db_path: Optional[Path] = None) -> None:
     with db_session(db_path) as conn:

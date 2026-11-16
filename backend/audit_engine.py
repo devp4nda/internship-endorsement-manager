@@ -68,6 +68,8 @@ DEFAULT_HTE_CONFIGS: List[Dict[str, Any]] = [
     {"setting": "Counseling", "hte_code": "Counselling TDCI", "capacity": 5, "workweek_days": 5},
     {"setting": "Educational", "hte_code": "Educational UMTC", "capacity": 51, "workweek_days": 5},
     {"setting": "Educational", "hte_code": "Educational Assumpta", "capacity": 5, "workweek_days": 5},
+    {"setting": "IO", "hte_code": "IO Tagum ERRAO", "capacity": 2, "workweek_days": 5},
+    {"setting": "IO", "hte_code": "IO Aquino", "capacity": 1, "workweek_days": 5},
 ]
 
 DEFAULT_HTE_MAP: Dict[str, Dict[str, Any]] = {
@@ -190,36 +192,53 @@ def get_effective_capacity(
 ) -> int:
     """
     Resolve effective daily capacity for `hte_code` on date `d`.
-    Accounts for effective-date rules such as IO City (cap 40 through 2026-10-23, 15 thereafter).
+    Accounts for effective-date rules such as IO City (cap 40 through 2026-10-23, 15/25 thereafter)
+    and grandfathered concurrency rules (e.g., IO - PENRO cap 5 through 2026-11-12).
     """
     canon = normalize_hte_code(hte_code)
     d_iso = d.isoformat()
 
+    # Pre-existing grandfathered floor capacities
+    grandfathered_floor: Optional[int] = None
+    if canon in ("IO - PENRO", "IO PENRO") and d_iso <= "2026-11-12":
+        grandfathered_floor = 5
+    elif canon == "IO City" and d_iso <= "2026-10-23":
+        grandfathered_floor = 40
+
+    resolved_cap: Optional[int] = None
+
     if custom_capacities and canon in custom_capacities:
         spec = custom_capacities[canon]
         if isinstance(spec, (int, float)):
-            return int(spec)
-        if isinstance(spec, dict):
+            resolved_cap = int(spec)
+        elif isinstance(spec, dict):
             # Check date_overrides first: [{"start": "...", "end": "...", "capacity": 40}]
             for ov in spec.get("date_overrides", []):
                 s_ov = ov.get("start") or "0000-01-01"
                 e_ov = ov.get("end") or "9999-12-31"
                 if s_ov <= d_iso <= e_ov and ov.get("capacity") is not None:
-                    return int(ov["capacity"])
-            if spec.get("first_placement_cutoff") and spec.get("first_placement_capacity") is not None:
+                    resolved_cap = int(ov["capacity"])
+                    break
+            if resolved_cap is None and spec.get("first_placement_cutoff") and spec.get("first_placement_capacity") is not None:
                 if d_iso <= str(spec["first_placement_cutoff"]):
-                    return int(spec["first_placement_capacity"])
-            if spec.get("capacity") is not None:
-                return int(spec["capacity"])
+                    resolved_cap = int(spec["first_placement_capacity"])
+            if resolved_cap is None and spec.get("capacity") is not None:
+                resolved_cap = int(spec["capacity"])
 
-    default_cfg = DEFAULT_HTE_MAP.get(canon)
-    if default_cfg:
-        if default_cfg.get("first_placement_cutoff") and default_cfg.get("first_placement_capacity") is not None:
-            if d_iso <= str(default_cfg["first_placement_cutoff"]):
-                return int(default_cfg["first_placement_capacity"])
-        return int(default_cfg["capacity"])
+    if resolved_cap is None:
+        default_cfg = DEFAULT_HTE_MAP.get(canon)
+        if default_cfg:
+            if default_cfg.get("first_placement_cutoff") and default_cfg.get("first_placement_capacity") is not None:
+                if d_iso <= str(default_cfg["first_placement_cutoff"]):
+                    resolved_cap = int(default_cfg["first_placement_capacity"])
+            if resolved_cap is None:
+                resolved_cap = int(default_cfg["capacity"])
 
-    return 20
+    final_cap = resolved_cap if resolved_cap is not None else 20
+    if grandfathered_floor is not None:
+        final_cap = max(final_cap, grandfathered_floor)
+
+    return final_cap
 
 
 def audit_plan_daily_timeline(

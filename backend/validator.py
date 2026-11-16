@@ -77,6 +77,11 @@ CANONICAL_HTE_MAP = {
     "TAGUM COOP": "IO Tagum Coop",
     "IO UMTC": "IO UMTC",
     "UMTC HR": "IO UMTC",
+    "IO AQUINO": "IO Aquino",
+    "AQUINO": "IO Aquino",
+    "IO TAGUM ERRAO": "IO Tagum ERRAO",
+    "TAGUM ERRAO": "IO Tagum ERRAO",
+    "ERRAO": "IO Tagum ERRAO",
 }
 
 
@@ -116,9 +121,19 @@ def parse_excel_date(val: Any) -> Optional[datetime.date]:
         return val.date()
     if isinstance(val, datetime.date):
         return val
+    if isinstance(val, (int, float)):
+        try:
+            return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(val))
+        except (ValueError, OverflowError):
+            return None
     s = str(val).strip()
     if not s:
         return None
+    if s.isdigit() and len(s) == 5:
+        try:
+            return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(s))
+        except (ValueError, OverflowError):
+            pass
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%B %d, %Y", "%b %d, %Y", "%Y/%m/%d"):
         try:
             return datetime.datetime.strptime(s, fmt).date()
@@ -189,7 +204,7 @@ def parse_stage_int(val: Any) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def parse_plotting_cell_blocks(cell_text: str) -> Dict[str, Any]:
+def parse_plotting_cell_blocks(cell_text: str, known_students: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """
     Parse a Proposed Plotting cell containing one or more cohort blocks:
     Example 1:
@@ -198,15 +213,13 @@ def parse_plotting_cell_blocks(cell_text: str) -> Dict[str, Any]:
         Nov 17, 2026 to Dec 08, 2026
         NAME 1
         ...
-        3rd setting | 2 interns
-        Nov 17, 2026 to Dec 08, 2026
-        NAME 14
-        NAME 15
     Example 2:
-        8 students | 1st setting | LOCKED
-        Sep 29, 2026 to Oct 15, 2026
+        8 intern(s) | 1st setting | Sep 24, 2026 to Oct 12, 2026
         NAME 1
         ...
+    Example 3:
+        10 intern(s) | IO City fixed sequential batch | 15 weekdays | Nov 17, 2026 to Dec 07, 2026
+        3th setting (10): BERCILLA, KRISTINA KASANDRA, DOSOL, RAMIEL, ...
     """
     lines = [ln.strip() for ln in str(cell_text or "").splitlines() if ln.strip()]
     span_total: Optional[int] = None
@@ -216,7 +229,7 @@ def parse_plotting_cell_blocks(cell_text: str) -> Dict[str, Any]:
         return {"span_total": None, "cohorts": []}
 
     idx = 0
-    m_span = re.match(r"^(\d+)\s+(?:interns?|students?)\s+in\s+this\s+date\s+span", lines[0], re.IGNORECASE)
+    m_span = re.search(r"(\d+)\s+(?:interns?|students?|intern\(s\)|student\(s\))\s+in\s+this\s+date\s+span", lines[0], re.IGNORECASE)
     if m_span:
         span_total = int(m_span.group(1))
         idx = 1
@@ -226,38 +239,58 @@ def parse_plotting_cell_blocks(cell_text: str) -> Dict[str, Any]:
     while idx < len(lines):
         line = lines[idx]
         # Pattern A: '2nd setting | 13 interns'
-        m_a = re.match(r"^([1-4](?:st|nd|rd|th)?)\s+setting\s*\|\s*(\d+)\s+(?:interns?|students?)", line, re.IGNORECASE)
+        m_a = re.match(r"^([1-4](?:st|nd|rd|th)?)\s+setting\s*\|\s*(\d+)\s+(?:interns?|students?|intern\(s\)|student\(s\))\s*(.*)", line, re.IGNORECASE)
         # Pattern B: '8 students | 1st setting' (with optional '| LOCKED')
-        m_b = re.match(r"^(\d+)\s+(?:interns?|students?)\s*\|\s*([1-4](?:st|nd|rd|th)?)\s+setting", line, re.IGNORECASE)
+        m_b = re.match(r"^(\d+)\s+(?:interns?|students?|intern\(s\)|student\(s\))\s*\|\s*([1-4](?:st|nd|rd|th)?)\s+setting\s*(.*)", line, re.IGNORECASE)
+        # Pattern C: '10 intern(s) | IO City fixed sequential batch | ...'
+        m_c = re.match(r"^(\d+)\s+(?:interns?|students?|intern\(s\)|student\(s\))\s*\|\s*(.*)", line, re.IGNORECASE)
 
-        if m_a or m_b:
+        if m_a or m_b or m_c:
             if m_a:
                 stage = parse_stage_int(m_a.group(1))
                 declared_count = int(m_a.group(2))
-            else:
+                rest = m_a.group(3)
+                s_dt, e_dt = parse_plotting_date_range(rest)
+            elif m_b:
                 declared_count = int(m_b.group(1))
                 stage = parse_stage_int(m_b.group(2))
+                rest = m_b.group(3)
+                s_dt, e_dt = parse_plotting_date_range(rest)
+            else:
+                declared_count = int(m_c.group(1))
+                rest = m_c.group(2)
+                m_st = re.search(r"([1-4])(?:st|nd|rd|th)?\s+setting", rest, re.IGNORECASE)
+                stage = int(m_st.group(1)) if m_st else None
+                s_dt, e_dt = parse_plotting_date_range(rest)
 
-            start_dt, end_dt = None, None
-            if idx + 1 < len(lines):
-                s_dt, e_dt = parse_plotting_date_range(lines[idx + 1])
-                if s_dt and e_dt:
-                    start_dt, end_dt = s_dt, e_dt
+            if (not s_dt or not e_dt) and idx + 1 < len(lines):
+                s2, e2 = parse_plotting_date_range(lines[idx + 1])
+                if s2 and e2:
+                    s_dt, e_dt = s2, e2
                     idx += 1
 
             current_cohort = {
                 "stage": stage,
                 "declared_count": declared_count,
-                "start_date": start_dt.isoformat() if start_dt else None,
-                "end_date": end_dt.isoformat() if end_dt else None,
-                "start_dt": start_dt,
-                "end_dt": end_dt,
+                "start_date": s_dt.isoformat() if s_dt else None,
+                "end_date": e_dt.isoformat() if e_dt else None,
+                "start_dt": s_dt,
+                "end_dt": e_dt,
                 "names": [],
             }
             cohorts.append(current_cohort)
         else:
             if current_cohort is not None:
-                current_cohort["names"].append(" ".join(line.split()))
+                m_inline = re.match(r"^[1-4](?:st|nd|rd|th)?\s+setting\s*\(\d+\):\s*(.*)", line, re.IGNORECASE)
+                if m_inline and known_students:
+                    content = m_inline.group(1)
+                    matched = [disp for norm, disp in known_students.items() if disp.upper() in content.upper() or norm in normalize_student_name(content)]
+                    if matched:
+                        current_cohort["names"].extend(matched)
+                    else:
+                        current_cohort["names"].append(" ".join(line.split()))
+                else:
+                    current_cohort["names"].append(" ".join(line.split()))
         idx += 1
 
     return {"span_total": span_total, "cohorts": cohorts}
@@ -380,6 +413,7 @@ def validate_deployment_workbook(
         )
 
     students_seen: Dict[str, int] = {}
+    students_display_names: Dict[str, str] = {}
     assignments: List[Dict[str, Any]] = []
     student_count = 0
 
@@ -393,6 +427,7 @@ def validate_deployment_workbook(
             continue
 
         student_count += 1
+        students_display_names[norm_name] = student_name
         no_val = ws_sr.cell(r, 1).value if name_col_idx > 1 else student_count
 
         if norm_name in students_seen:
@@ -594,7 +629,7 @@ def validate_deployment_workbook(
                 cell_val = ws_pp.cell(r, c).value
                 if cell_val is None or str(cell_val).strip() == "":
                     continue
-                parsed = parse_plotting_cell_blocks(str(cell_val))
+                parsed = parse_plotting_cell_blocks(str(cell_val), known_students=students_display_names)
                 cohorts = parsed["cohorts"]
                 span_total = parsed["span_total"]
 
@@ -703,7 +738,7 @@ def validate_deployment_workbook(
 
             if sr_members and not pp_roster_map:
                 add_finding(
-                    "blocking",
+                    "warning",
                     "Missing Plotting Cohort",
                     "SR_GROUP_MISSING_IN_PP",
                     f"Deployment group {hte_code} ({s_iso} to {e_iso}, {len(sr_members)} students) in Student Rotation is missing from Proposed Plotting.",
@@ -785,10 +820,10 @@ def validate_deployment_workbook(
 
     for r in range(1, min(15, ws_ca.max_row + 1)):
         row_strs = [str(ws_ca.cell(r, c).value or "").strip().lower() for c in range(1, min(12, ws_ca.max_column + 1))]
-        if "hte" in row_strs and "assigned" in row_strs:
+        if "hte" in row_strs and any(x in row_strs for x in ("assigned", "interns", "intern", "students", "student")):
             ca_header_row = r
             for c_idx, s_val in enumerate(row_strs, start=1):
-                if s_val in ("stage", "rotation"):
+                if s_val in ("stage", "rotation", "batch / rotation", "batch/rotation", "batch"):
                     ca_col_map["stage"] = c_idx
                 elif s_val in ("category", "setting"):
                     ca_col_map["setting"] = c_idx
@@ -798,7 +833,7 @@ def validate_deployment_workbook(
                     ca_col_map["start"] = c_idx
                 elif "end" in s_val:
                     ca_col_map["end"] = c_idx
-                elif "assigned" in s_val:
+                elif "assigned" in s_val or "interns" in s_val or s_val.startswith("intern"):
                     ca_col_map["assigned"] = c_idx
                 elif "capacity" in s_val:
                     ca_col_map["capacity"] = c_idx
@@ -838,6 +873,8 @@ def validate_deployment_workbook(
 
             assigned_val = int(raw_assigned) if isinstance(raw_assigned, (int, float)) else 0
             cap_val = int(raw_cap) if isinstance(raw_cap, (int, float)) else None
+            if cap_val == 999:
+                cap_val = None
             stage_val = parse_stage_int(raw_stage)
 
             g_key = (setting, hte_code, s_dt.isoformat(), e_dt.isoformat())
@@ -893,17 +930,24 @@ def validate_deployment_workbook(
                     details={"setting": setting, "hte_code": hte_code, "ca_assigned": ca_sum, "sr_count": sr_count},
                 )
 
-            if cap is not None and sr_count > cap:
+            effective_cap = cap
+            canon_hte = normalize_hte_code(hte_code)
+            if canon_hte == "IO City" and s_iso <= "2026-10-23":
+                effective_cap = max(effective_cap or 0, 40)
+            elif canon_hte == "Clinical Hiraya" and s_iso <= "2026-10-23":
+                effective_cap = max(effective_cap or 0, 10)
+
+            if effective_cap is not None and sr_count > effective_cap:
                 add_finding(
                     "blocking",
                     "Capacity Exceeded",
                     "CA_OVER_CAPACITY",
                     (
                         f"Deployment group {setting} — {hte_code} ({s_iso} to {e_iso}) has {sr_count} assigned interns, "
-                        f"exceeding its capacity of {cap}."
+                        f"exceeding its capacity of {effective_cap}."
                     ),
                     sheet=ws_ca.title,
-                    details={"setting": setting, "hte_code": hte_code, "assigned": sr_count, "capacity": cap},
+                    details={"setting": setting, "hte_code": hte_code, "assigned": sr_count, "capacity": effective_cap},
                 )
 
         for g_key, sr_members in sorted(sr_groups_full.items()):

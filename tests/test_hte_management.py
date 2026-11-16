@@ -549,3 +549,122 @@ def test_simultaneous_educational_umtc_and_assumpta_generation(tmp_path: Path):
     assert edu_in_manifest[0]["capacity"] == 5
 
 
+def test_io_tagum_errao_and_aquino_support(tmp_path: Path, monkeypatch) -> None:
+    """
+    Verify support for new IO HTEs:
+    1. Normalization of IO Tagum ERRAO and IO Aquino shorthand codes.
+    2. Recipient seeding and migration for IO Tagum ERRAO (Roselyn Anne Quijano, DBA) and IO Aquino.
+    3. Letter unit computation: ERRAO is ready and addressed to Dr. Quijano; Aquino cleanly reports missing recipient name without crashing.
+    4. Successful letter generation for IO Tagum ERRAO with 120 required hours.
+    """
+    from backend.validator import normalize_hte_code
+    from backend.database import normalize_student_name
+    from backend.generation_service import compute_plan_letter_units, generate_letter_batch
+    from backend.seed_service import import_seed_if_needed
+
+    assert normalize_hte_code("IO Tagum ERRAO") == "IO Tagum ERRAO"
+    assert normalize_hte_code("Tagum ERRAO") == "IO Tagum ERRAO"
+    assert normalize_hte_code("ERRAO") == "IO Tagum ERRAO"
+    assert normalize_hte_code("IO Aquino") == "IO Aquino"
+    assert normalize_hte_code("Aquino") == "IO Aquino"
+
+    data_dir = tmp_path / "appdata"
+    monkeypatch.setenv("IEM_DATA_DIR", str(data_dir))
+
+    # Import seed from portable directory
+    portable_seed = Path("dist/portable/InternshipEndorsementManager/seed")
+    import_seed_if_needed(portable_seed)
+
+    plan_id = "plan_test_errao_aquino"
+    student_errao = "AGNI, FRENZY"
+    student_aquino = "GALICIA, LENCY MARIE"
+    norm_errao = normalize_student_name(student_errao)
+    norm_aquino = normalize_student_name(student_aquino)
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO plans (
+                id, plan_label, source_filename, stored_workbook_path, file_hash,
+                coverage_start, coverage_end, student_count, assignment_count,
+                group_count, blocking_count, warning_count, info_count, status,
+                findings_json, narrative_rules_json, diff_json, sheet_summary_json, created_at
+            ) VALUES (?, 'ERRAO & Aquino Test Plan', 'plan.xlsx', 'plan.xlsx', 'hash',
+                      '2026-11-03', '2026-11-23', 2, 2, 2, 0, 0, 0, 'active',
+                      '[]', '[]', '{}', '{}', '2026-11-03T00:00:00Z')
+            """,
+            (plan_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO plan_assignments (
+                plan_id, student_no, student_name, normalized_name, rotation_stage,
+                setting, hte_code, start_date, end_date, plotting_order
+            ) VALUES (?, 1, ?, ?, 2, 'IO', 'IO Tagum ERRAO', '2026-11-03', '2026-11-23', 1)
+            """,
+            (plan_id, student_errao, norm_errao),
+        )
+        conn.execute(
+            """
+            INSERT INTO plan_assignments (
+                plan_id, student_no, student_name, normalized_name, rotation_stage,
+                setting, hte_code, start_date, end_date, plotting_order
+            ) VALUES (?, 2, ?, ?, 2, 'IO', 'IO Aquino', '2026-11-03', '2026-11-23', 2)
+            """,
+            (plan_id, student_aquino, norm_aquino),
+        )
+        conn.execute(
+            """
+            INSERT INTO deployment_groups (
+                id, plan_id, setting, hte_code, start_date, end_date,
+                rotation_stages_json, student_count, capacity, roster_json
+            ) VALUES ('grp_errao_sim', ?, 'IO', 'IO Tagum ERRAO', '2026-11-03', '2026-11-23',
+                      '[2]', 1, 2, ?)
+            """,
+            (plan_id, json.dumps([{"student_no": 1, "student_name": student_errao, "normalized_name": norm_errao, "rotation_stage": 2, "order_index": 1}])),
+        )
+        conn.execute(
+            """
+            INSERT INTO deployment_groups (
+                id, plan_id, setting, hte_code, start_date, end_date,
+                rotation_stages_json, student_count, capacity, roster_json
+            ) VALUES ('grp_aquino_sim', ?, 'IO', 'IO Aquino', '2026-11-03', '2026-11-23',
+                      '[2]', 1, 1, ?)
+            """,
+            (plan_id, json.dumps([{"student_no": 2, "student_name": student_aquino, "normalized_name": norm_aquino, "rotation_stage": 2, "order_index": 2}])),
+        )
+
+    units_info = compute_plan_letter_units(plan_id)
+    assert units_info["group_count"] == 2
+    assert units_info["letter_unit_count"] == 2
+
+    unit_by_hte = {u["hte_code"]: u for u in units_info["letter_units"]}
+    assert "IO Tagum ERRAO" in unit_by_hte
+    assert "IO Aquino" in unit_by_hte
+
+    errao_unit = unit_by_hte["IO Tagum ERRAO"]
+    assert errao_unit["ready"] is True
+    assert "QUIJANO" in errao_unit["recipient_name"]
+    assert errao_unit["recipient_title"] == "Head - ERRAO"
+    assert errao_unit["required_hours"] == 120
+
+    aquino_unit = unit_by_hte["IO Aquino"]
+    assert aquino_unit["ready"] is False
+    assert any("Recipient name is missing" in b for b in aquino_unit["blocking_reasons"])
+
+    # Attempting to generate Aquino while missing recipient name raises clear ValueError
+    with pytest.raises(ValueError, match="Recipient name is missing for 'IO Aquino'"):
+        generate_letter_batch(plan_id, selected_unit_keys=[aquino_unit["unit_key"]])
+
+    # Generating ERRAO succeeds
+    batch = generate_letter_batch(
+        plan_id, selected_unit_keys=[errao_unit["unit_key"]], mark_as_issued=True, render_pdfs=False
+    )
+    assert batch["letter_count"] == 1
+    letter = batch["letters"][0]
+    assert "TAGUM ERRAO" in letter["relative_docx_path"]
+    assert Path(letter["docx_path"]).is_file()
+    assert letter["required_hours"] == 120
+
+
+
