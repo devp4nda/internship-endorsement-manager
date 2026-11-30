@@ -541,9 +541,6 @@ export function App() {
       setSelectedPlan(res.plan);
       await refreshOverview();
       await loadPlansView(res.plan.id);
-      if (planSubTab === "diagnostics") {
-        await handleOpenDiagnostics(res.plan.id);
-      }
       setBanner({
         type: "success",
         text: `Workbook successfully repaired! Applied ${res.repair_report.repairs_applied_count} fix(es). Remaining blocking errors: ${res.repair_report.remaining_blocking_count}. Plan is now ready for review.`,
